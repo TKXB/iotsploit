@@ -19,7 +19,7 @@ from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from pydantic import ValidationError
 
-from iotsploit_core.domain.observation import Fact, ObservationRecord
+from iotsploit_core.domain.observation import UDS_PROBE_SOURCE, Fact, ObservationRecord
 from iotsploit_core.domain.observation_reconcile import reconcile_observations
 
 logger = logging.getLogger(__name__)
@@ -61,10 +61,8 @@ def get_current_observations(request):
     scan, when -- because two tools may report on the same subject and the
     caller has to be able to tell them apart.
 
-    ``component_id`` and ``source`` narrow the query itself: they are scan-run
-    columns. ``protocol`` and ``subject_kind`` describe individual facts, so
-    they are applied to the records afterwards -- the same answer, but it does
-    not pretend to save the database any work.
+    ``source`` narrows the query. ``component_id`` filters the returned
+    component, which for UDS Probe is resolved against the current target.
     """
     target_id = request.GET.get('target_id')
     if not target_id:
@@ -79,7 +77,6 @@ def get_current_observations(request):
 
         records, scans = ObservationRepository().current_with_scans(
             target_id,
-            component_id=request.GET.get('component_id'),
             source=request.GET.get('source'),
             include_samples=include_samples,
         )
@@ -91,7 +88,12 @@ def get_current_observations(request):
         logger.error(f"Error reading observations for {target_id}: {str(e)}")
         return JsonResponse({'error': str(e)}, status=500)
 
-    return JsonResponse(_current_observations_payload(target_id, records, scans))
+    payload = _current_observations_payload(target_id, records, scans)
+    component_id = request.GET.get('component_id')
+    if component_id is not None:
+        payload['observations'] = [item for item in payload['observations'] if item['component_id'] == component_id]
+        payload['scans'] = [scan for scan in payload['scans'] if scan['component_id'] == component_id]
+    return JsonResponse(payload)
 
 
 def _current_observations_payload(
@@ -116,7 +118,9 @@ def _current_observations_payload(
         'observations': [
             {
                 'fact_id': item.record.fact_id,
-                'component_id': item.record.component_id,
+                'component_id': (
+                    item.resolved_component_id if item.record.source == UDS_PROBE_SOURCE else item.record.component_id
+                ),
                 'resolved_component_id': item.resolved_component_id,
                 'attribution': item.attribution,
                 'documentation': item.documentation,
@@ -205,8 +209,8 @@ def record_observations(request):
     looked at ("tcp:22,80,443", not "tcp") and the claim stays true.
 
     Completeness here is safe in a way it would not be if the caller chose its
-    own source. ``source`` is one of the repository's COMPARABLE_SCOPE_FIELDS,
-    so a scan under ``agent:x`` is never comparable with one under ``can_sniff``
+    own source. Snapshot selection groups by ``source``, so a scan under
+    ``agent:x`` is never comparable with one under ``can_sniff``
     -- an agent's snapshot can only ever replace its own previous snapshot of
     the same scope, and cannot make a plugin's facts vanish.
 
