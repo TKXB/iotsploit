@@ -152,6 +152,7 @@ class TargetManager:
         if not target.target_id:
             raise ValueError("target_id is required: a target without an id cannot be addressed")
 
+        target.validate_component_ids()
         session = self.Session()
         try:
             existing_target = session.query(TargetDBModel).filter_by(target_id=target.target_id).first()
@@ -285,45 +286,50 @@ class TargetManager:
     # ---------------- hydrate / update helpers ----------------
 
     @staticmethod
-    def _hydrate_target(target_data: Dict[str, Any], target_class: Type[Target]) -> Target:
+    def _hydrate_target(
+        target_data: Dict[str, Any], target_class: Type[Target], *, for_write: bool = False
+    ) -> Target:
         """Build a domain Target from a dict payload.
 
         Class selection stays with the caller on purpose: the JSON import path
         honours registered target types, while the request path knows only
         Vehicle and GenericTarget. Only the field hydration is shared.
         """
-        target_data = fold_legacy_interfaces(target_data)
+        target_data = fold_legacy_interfaces(target_data, deduplicate=not for_write)
         # Components are resolved by the model itself, so that constructing a
         # target anywhere gets the same typed components this path used to
         # build by hand -- including create_target below, which never did.
-        return target_class(
-            target_id=target_data.get("target_id", ""),
-            name=target_data.get("name", ""),
-            type=target_data.get("type", "vehicle"),
-            status=target_data.get("status", "active"),
-            properties=target_data.get("properties") or {},
-            ip_address=target_data.get("ip_address"),
-            location=target_data.get("location"),
-            components=target_data.get("components") or [],
-            buses=target_data.get("buses") or [],
-            edges=target_data.get("edges") or [],
+        return target_class.model_validate(
+            {
+                "target_id": target_data.get("target_id", ""),
+                "name": target_data.get("name", ""),
+                "type": target_data.get("type", "vehicle"),
+                "status": target_data.get("status", "active"),
+                "properties": target_data.get("properties") or {},
+                "ip_address": target_data.get("ip_address"),
+                "location": target_data.get("location"),
+                "components": target_data.get("components") or [],
+                "buses": target_data.get("buses") or [],
+                "edges": target_data.get("edges") or [],
+            },
+            context={"for_write": for_write},
         )
 
-    def create_target_instance(self, target_data: Dict[str, Any]) -> Target:
+    def create_target_instance(self, target_data: Dict[str, Any], *, for_write: bool = False) -> Target:
         """
         Create a domain Target instance from a dict (as returned by get_all_targets or request payloads).
         All target types now share the same fields (ip_address, location, components).
         """
         # Vehicle has the ADB helper methods; everything else is generic.
         target_class = Vehicle if target_data.get("type", "vehicle") == "vehicle" else GenericTarget
-        return self._hydrate_target(target_data, target_class)
+        return self._hydrate_target(target_data, target_class, for_write=for_write)
 
     def update_target(self, target_data: Dict[str, Any]) -> bool:
         """
         Update a target from dict payload. Returns success flag.
         """
         try:
-            target_instance = self.create_target_instance(target_data)
+            target_instance = self.create_target_instance(target_data, for_write=True)
             self.save_target(target_instance)
             # keep current_target in sync if it's the same target
             if self.current_target and getattr(self.current_target, "target_id", None) == target_instance.target_id:
@@ -338,7 +344,7 @@ class TargetManager:
         Add a new target from dict payload. Returns success flag.
         """
         try:
-            target_instance = self.create_target_instance(target_data)
+            target_instance = self.create_target_instance(target_data, for_write=True)
             self.save_target(target_instance)
             return True
         except Exception as e:
@@ -439,7 +445,7 @@ class TargetManager:
                 continue
 
             target_class = self.targets.get(target.get("type", "vehicle"), Vehicle)
-            target_instance = self._hydrate_target(target, target_class)
+            target_instance = self._hydrate_target(target, target_class, for_write=True)
             self.save_target(target_instance)
             self.current_target = target_instance
             imported_count += 1

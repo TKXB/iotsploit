@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime
 
 import django
 import pytest
@@ -26,10 +27,14 @@ if not apps.ready:
     django.setup()
 
 from django.test import RequestFactory  # noqa: E402
+from sqlalchemy import create_engine  # noqa: E402
+from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 import iotsploit_django.view_handlers.target_views as views  # noqa: E402
+from iotsploit_core.domain.observation import ObservationRecord  # noqa: E402
+from iotsploit_core.domain.observation_reconcile import reconcile_observations  # noqa: E402
 from iotsploit_core.domain.target import Vehicle  # noqa: E402
-from iotsploit_django.adapters.django.target_models import TargetManager  # noqa: E402
+from iotsploit_django.adapters.django.target_models import TargetDBModel, TargetManager  # noqa: E402
 
 pytestmark = pytest.mark.contract
 
@@ -247,3 +252,86 @@ def test_the_store_refuses_a_target_with_no_id():
 
     with pytest.raises(ValueError, match="target_id is required"):
         TargetManager.save_target(NoDatabase(), stranded)
+
+@pytest.mark.parametrize("bad_id, reason", [(None, "is required"), ("   ", "is required"), (" c_soc ", "duplicate component_id")])
+def test_component_id_validation_reports_the_row_on_both_write_routes(stored, bad_id, reason):
+    payload = network(target_id="new_target")
+    payload["components"].append({"component_id": bad_id, "name": "Gateway", "type": "generic"})
+
+    for response in (
+        create(payload),
+        edit({"components": payload["components"], "edges": [{"source": "unknown", "target": "b_lan", "relation": "bus_member"}]}),
+    ):
+        assert response.status_code == 400
+        assert "component #2 ('Gateway')" in json.loads(response.content)["error"]
+        assert reason in json.loads(response.content)["error"]
+    assert stored.saved is None
+
+
+def test_create_rejects_duplicate_legacy_interface_ids(manager):
+    fake = manager()
+    payload = network(interfaces=[{"interface_id": "c_soc", "name": "Ethernet"}])
+
+    response = create(payload)
+
+    assert response.status_code == 400
+    assert "duplicate component_id" in json.loads(response.content)["error"]
+    assert fake.saved is None
+
+
+def test_edit_requires_explicit_edges_when_repairing_a_shared_endpoint(manager):
+    data = network()
+    data["components"].append({"component_id": "c_soc", "name": "Gateway", "type": "generic"})
+    stored = manager(existing=[data])
+    repaired = [data["components"][0], {**data["components"][1], "component_id": "gateway-fixed"}]
+
+    response = edit({"components": repaired})
+
+    assert response.status_code == 400
+    assert "Edge #1: ambiguous source" in json.loads(response.content)["error"]
+    assert stored.saved is None
+    assert edit({"components": repaired, "edges": data["edges"]}).status_code == 200
+
+
+def test_repaired_host_observation_resolves_after_saving_and_reloading(monkeypatch):
+    engine = create_engine("sqlite://")
+    try:
+        TargetDBModel.__table__.create(engine)
+        manager = object.__new__(TargetManager)
+        manager.Session = sessionmaker(bind=engine)
+        manager.current_target = None
+        monkeypatch.setattr(views.TargetManager, "get_instance", lambda: manager)
+        host = "192.168.1.31"
+        component = {
+            "component_id": "",
+            "name": "Gateway",
+            "facets": {"doip": {"host": host, "logical_address": 4096}},
+        }
+        edge = {"source": "", "target": "b_lan", "relation": "bus_member"}
+        legacy = network(components=[component], edges=[edge])
+        with manager.Session.begin() as session:
+            session.add(TargetDBModel(manager.create_target_instance(legacy)))
+
+        observation = ObservationRecord(
+            fact_id="existing-host", scan_id="saved-scan", target_id=TARGET_ID,
+            component_id=None,
+            scope_key="nmap:lan:192.168.1.0/24", source="nmap",
+            protocol="ip", subject_kind="host", subject_id=host,
+            observed_property="alive", value=True, observed_at=datetime(2026, 12, 3),
+        )
+        before, _ = reconcile_observations(manager.get_target(TARGET_ID), [observation], [])
+        assert before[0].resolved_component_id is None
+
+        response = edit({
+            "components": [{**component, "component_id": "gateway-fixed"}],
+            "edges": [{**edge, "source": "gateway-fixed"}],
+        })
+
+        assert response.status_code == 200
+        reloaded = manager.get_target(TARGET_ID)
+        assert reloaded["edges"][0]["source"] == "gateway-fixed"
+        assert reloaded["components"][0]["facets"]["doip"]["host"] == host
+        after, _ = reconcile_observations(reloaded, [observation], [])
+        assert after[0].resolved_component_id == "gateway-fixed"
+    finally:
+        engine.dispose()

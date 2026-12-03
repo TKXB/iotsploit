@@ -5,6 +5,7 @@ from iotsploit_core.domain.summary import summarize_target
 from iotsploit_core.domain.target import ComponentFactory, TARGET_TYPES
 from iotsploit_django.tools.xlogger import xlog
 import json
+from collections import Counter
 
 logger = xlog.get_logger('target_views')
 
@@ -97,7 +98,7 @@ def select_target(request):
             logger.debug("select_target: No targets found in database")
         
         # Find the target with the matching ID
-        selected_target = next((t for t in targets if t['target_id'] == target_id), None)
+        selected_target = next((dict(t) for t in targets if t['target_id'] == target_id), None)
         if not selected_target:
             logger.debug(f"select_target: Target with ID '{target_id}' not found in available targets")
             return JsonResponse({'error': 'Target not found'}, status=404)
@@ -200,10 +201,13 @@ def edit_target(request):
         targets = target_manager.get_all_targets()
         
         # Find the target with the matching ID
-        target = next((t for t in targets if t['target_id'] == target_id), None)
+        target = next((dict(t) for t in targets if t['target_id'] == target_id), None)
         if not target:
             return JsonResponse({'error': 'Target not found'}, status=404)
         
+        # Keep the original endpoint owners available while validating the replacement.
+        prior_components = target.get('components', [])
+        prior_edges = target.get('edges', [])
         # Log the incoming updates for debugging
         logger.debug(f"Received updates for target {target_id}: {updates}")
         
@@ -235,10 +239,20 @@ def edit_target(request):
         # bare 500. An edge naming a component the update just deleted is the
         # commonest way to land here.
         try:
-            target_manager.create_target_instance(target)
+            target_manager.create_target_instance(target, for_write=True)
         except Exception as exc:
             logger.debug(f"edit_target rejected {target_id}: {exc}")
             return JsonResponse({'error': f'Invalid target: {exc}'}, status=400)
+
+        if 'edges' not in updates and ('components' in updates or 'interfaces' in updates):
+            previous_owners = Counter(row.get('component_id', '') for row in prior_components)
+            for position, edge in enumerate(prior_edges, 1):
+                for role in ('source', 'target'):
+                    if previous_owners[edge[role]] > 1:
+                        return JsonResponse({
+                            'error': f'Edge #{position}: ambiguous {role} {edge[role]!r}; '
+                                     'include the resolved edges with the component repair',
+                        }, status=400)
 
         if not target_manager.update_target(target):
             return JsonResponse({'error': f'Failed to update target {target_id}'}, status=500)
@@ -321,7 +335,7 @@ def create_target(request):
         # returns False, which reaches the caller as a bare 500 -- no use to
         # anyone, and no use at all to a client trying to correct itself.
         try:
-            target_instance = target_manager.create_target_instance(target_data)
+            target_instance = target_manager.create_target_instance(target_data, for_write=True)
         except Exception as exc:
             logger.debug(f"create_target rejected {target_data['target_id']}: {exc}")
             return JsonResponse({'error': f'Invalid target: {exc}'}, status=400)
@@ -369,7 +383,7 @@ def delete_target(request):
         
         # Check if target exists
         targets = target_manager.get_all_targets()
-        target = next((t for t in targets if t['target_id'] == target_id), None)
+        target = next((dict(t) for t in targets if t['target_id'] == target_id), None)
         if not target:
             return JsonResponse({'error': 'Target not found'}, status=404)
         

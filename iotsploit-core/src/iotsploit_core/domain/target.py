@@ -3,7 +3,7 @@ from __future__ import annotations
 from abc import ABC
 from typing import Any, Dict, List, Optional, Type
 
-from pydantic import BaseModel, Field, SerializeAsAny, field_validator, model_validator
+from pydantic import BaseModel, Field, SerializeAsAny, ValidationInfo, field_validator, model_validator
 
 from iotsploit_core.domain.facet import Facet, resolve_facets
 
@@ -57,13 +57,15 @@ class Target(BaseModel, ABC):
         ]
 
     @model_validator(mode="after")
-    def _check_edge_endpoints(self) -> "Target":
+    def _validate_topology(self, info: ValidationInfo) -> "Target":
         """Every edge endpoint must resolve to something on this target.
 
         An edge to a deleted component is not a harmless leftover: it is a
         topology claim that reads as true and answers reachability questions
         wrongly. Better to reject the write than to store a lie.
         """
+        if info.context and info.context.get("for_write"):
+            self.validate_component_ids()
         if not self.edges:
             return self
         known = {self.target_id}
@@ -77,6 +79,21 @@ class Target(BaseModel, ABC):
                         f"known ids: {sorted(known)}"
                     )
         return self
+
+    def validate_component_ids(self) -> None:
+        """Require usable component identities on writes, including legacy repairs."""
+        positions: dict[str, int] = {}
+        for position, component in enumerate(self.components, 1):
+            component_id = component.component_id.strip()
+            label = f"component #{position} ({component.name!r})"
+            if not component_id:
+                raise ValueError(f"{label}: component_id is required")
+            if component_id in positions:
+                raise ValueError(
+                    f"{label}: duplicate component_id {component_id!r} "
+                    f"(also used by component #{positions[component_id]})"
+                )
+            positions[component_id] = position
 
     def get_info(self) -> Dict[str, Any]:
         return self.model_dump()
@@ -185,7 +202,8 @@ class ComponentFactory:
             else:
                 filtered_data.setdefault("properties", {})[key] = value
 
-        filtered_data.setdefault("component_id", comp_data.get("component_id", ""))
+        if filtered_data.get("component_id") is None:
+            filtered_data["component_id"] = ""
         filtered_data.setdefault("name", comp_data.get("name", ""))
         filtered_data.setdefault("type", comp_type)
         filtered_data.setdefault("status", "active")
@@ -197,7 +215,7 @@ class ComponentFactory:
         return list(cls._component_types.keys())
 
 
-def fold_legacy_interfaces(data: Dict[str, Any]) -> Dict[str, Any]:
+def fold_legacy_interfaces(data: Dict[str, Any], *, deduplicate: bool = True) -> Dict[str, Any]:
     """Move a stored target's ``interfaces`` into its ``components``.
 
     Interfaces were a parallel list with a component's shape minus facets.
@@ -208,6 +226,9 @@ def fold_legacy_interfaces(data: Dict[str, Any]) -> Dict[str, Any]:
     into one namespace -- so an interface keeps its id and every edge goes on
     pointing at the same thing. Folding twice is a no-op, which is what makes
     this safe to run on every read.
+
+    Reads collapse mirrored legacy rows with usable IDs. Writes leave duplicates
+    visible for validation. Blank legacy IDs cannot identify a mirrored row.
 
     Returns a new dict; the argument is left alone.
     """
@@ -224,7 +245,7 @@ def fold_legacy_interfaces(data: Dict[str, Any]) -> Dict[str, Any]:
             continue
         item = dict(raw)
         item["component_id"] = item.pop("interface_id", None) or item.get("component_id") or ""
-        if item["component_id"] in taken:
+        if deduplicate and str(item["component_id"]).strip() and item["component_id"] in taken:
             continue
         item.setdefault("type", "interface")
         components.append(item)
