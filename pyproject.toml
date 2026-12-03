@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "sat-toolkit"
-version = "0.0.10"
+version = "0.0.11"
 description = "Iotsploit Toolkit"
 authors = ["tk"]
 package-mode = false
