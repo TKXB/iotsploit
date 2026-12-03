@@ -16,7 +16,14 @@ import re
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Sequence
 
-from iotsploit_core.domain.observation import SUBJECT_SELF, ObservationRecord, ScanSummary
+from iotsploit_core.domain.observation import (
+    SUBJECT_SELF,
+    UDS_PROBE_SCOPE_PREFIX,
+    UDS_PROBE_SOURCE,
+    ObservationRecord,
+    ScanSummary,
+)
+from iotsploit_core.utils import as_number
 
 _IPV4_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
 _PORT_SUFFIX_RE = re.compile(r":(\d{1,5})(?:/(?:tcp|udp))?$")
@@ -99,6 +106,7 @@ class _TargetFacetIndex:
         self.components_by_ip: dict[str, set[str]] = {}
         self.component_ports: dict[str, set[int]] = {}
         self.component_doip: dict[str, tuple[Optional[str], Optional[int]]] = {}
+        self.components_by_doip_address: dict[tuple[str, int, int], set[str]] = {}
 
         if not isinstance(target, Mapping):
             return
@@ -179,6 +187,12 @@ class _TargetFacetIndex:
                 host_str = host.strip() if isinstance(host, str) and _is_valid_ipv4(host.strip()) else None
                 port_int = int(port) if isinstance(port, (int, float)) else None
                 self.component_doip[comp_id] = (host_str, port_int)
+                try:
+                    address = _doip_address(host, doip_facet.get("port", 13400), doip_facet.get("logical_address"))
+                except ValueError:
+                    pass
+                else:
+                    self.components_by_doip_address.setdefault(address, set()).add(comp_id)
                 if host_str:
                     self.components_by_ip.setdefault(host_str, set()).add(comp_id)
                 if port_int:
@@ -207,6 +221,17 @@ class _TargetFacetIndex:
                                 if _is_valid_ipv4(raw_ip):
                                     self.components_by_ip.setdefault(raw_ip, set()).add(comp_id)
 
+    def resolve_uds_probe_component(self, scope_key: str) -> Optional[str]:
+        if not scope_key.startswith(UDS_PROBE_SCOPE_PREFIX):
+            return None
+        try:
+            host, port, logical_address = scope_key.removeprefix(UDS_PROBE_SCOPE_PREFIX).rsplit(":", 2)
+            address = _doip_address(host, port, logical_address)
+        except ValueError:
+            return None
+        matches = self.components_by_doip_address.get(address)
+        return next(iter(matches)) if matches and len(matches) == 1 else None
+
     def resolve_bus_id(self, scope_key: str) -> Optional[str]:
         if not scope_key or not self.bus_ids:
             return None
@@ -228,6 +253,14 @@ class _TargetFacetIndex:
                         if net.subnet_of(bus_net) or bus_net.subnet_of(net):
                             return bus_id
         return None
+
+
+def _doip_address(host: Any, port: Any, logical_address: Any) -> tuple[str, int, int]:
+    if not isinstance(host, str) or not host.strip():
+        raise ValueError("DoIP address requires a host")
+    port = as_number(port, "DoIP port", minimum=1, maximum=65535)
+    logical_address = as_number(logical_address, "DoIP logical address", minimum=0, maximum=65535)
+    return host.strip().casefold(), port, logical_address
 
 
 def resolve_scan_bus_id(target: Optional[Mapping[str, Any]], scope_key: str) -> Optional[str]:
@@ -252,8 +285,11 @@ def reconcile_observations(
         host_key = extract_host_ip(protocol, subject_id, record.value)
 
         # 1. Attribution
-        if record.component_id:
-            resolved_component_id: Optional[str] = record.component_id
+        if record.source == UDS_PROBE_SOURCE:
+            resolved_component_id = index.resolve_uds_probe_component(record.scope_key)
+            attribution = "inferred" if resolved_component_id is not None else "unclaimed"
+        elif record.component_id:
+            resolved_component_id = record.component_id
             attribution = "declared"
         else:
             resolved_component_id = _infer_component(
@@ -293,7 +329,11 @@ def reconcile_observations(
             "scan_id": scan.scan_id,
             "source": scan.source,
             "scope_key": scan.scope_key,
-            "component_id": scan.component_id,
+            "component_id": (
+                index.resolve_uds_probe_component(scan.scope_key)
+                if scan.source == UDS_PROBE_SOURCE
+                else scan.component_id
+            ),
             "bus_id": index.resolve_bus_id(scan.scope_key),
             "is_complete": scan.is_complete,
             "facts_count": scan.facts_count,

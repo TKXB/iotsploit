@@ -16,10 +16,12 @@ import uuid
 from datetime import datetime
 from typing import Iterable, List, Optional
 
-from sqlalchemy import delete, func, select, tuple_
+from sqlalchemy import case, delete, func, select, tuple_
 from sqlalchemy.exc import SQLAlchemyError
 
 from iotsploit_core.domain.observation import (
+    LEGACY_UDS_PROBE_COMPONENT_ID,
+    UDS_PROBE_SOURCE,
     Fact,
     ObservationRecord,
     ObservationScope,
@@ -37,10 +39,19 @@ from iotsploit_django.tools.xlogger import xlog
 
 _LOG_NAME = "observation_repository"
 
-# A scan scope is comparable with another only when all of these match. Diffing
-# across different scopes would report everything outside the narrower scope as
-# having disappeared.
-COMPARABLE_SCOPE_FIELDS = ("component_id", "source", "scope_key")
+
+def _comparable_scope_columns():
+    scan = ScanRunDBModel
+    # Older UDS Probe scans declared a placeholder for the same endpoint scope.
+    # Normalize it for snapshot selection while retaining the stored scan metadata.
+    component = case(
+        (
+            (scan.source == UDS_PROBE_SOURCE) & (scan.component_id == LEGACY_UDS_PROBE_COMPONENT_ID),
+            None,
+        ),
+        else_=scan.component_id,
+    )
+    return component, scan.source, scan.scope_key
 
 
 class ObservationPersistenceError(RuntimeError):
@@ -243,8 +254,9 @@ class ObservationRepository:
         """Return ``(observations, active_scans)`` for ``target_id``."""
         session = self._session_factory()
         try:
+            comparable_component, _, _ = _comparable_scope_columns()
             query = (
-                session.query(ScanRunDBModel)
+                session.query(ScanRunDBModel, comparable_component)
                 .filter(
                     ScanRunDBModel.target_id == target_id,
                     ScanRunDBModel.status == ScanStatus.SUCCEEDED.value,
@@ -254,7 +266,7 @@ class ObservationRepository:
             if not include_samples:
                 query = query.filter(ScanRunDBModel.is_complete.is_(True))
             if component_id is not None:
-                query = query.filter(ScanRunDBModel.component_id == component_id)
+                query = query.filter(comparable_component == component_id)
             if source is not None:
                 query = query.filter(ScanRunDBModel.source == source)
 
@@ -263,8 +275,8 @@ class ObservationRepository:
             # - any newer sample scans (is_complete=False) to merge additively.
             baseline_by_scope: dict[tuple, ScanRunDBModel] = {}
             samples_by_scope: dict[tuple, list[ScanRunDBModel]] = {}
-            for scan in query.all():
-                key = tuple(getattr(scan, field) for field in COMPARABLE_SCOPE_FIELDS)
+            for scan, comparable_id in query.all():
+                key = (comparable_id, scan.source, scan.scope_key)
                 if key in baseline_by_scope:
                     continue
                 if scan.is_complete:
@@ -371,10 +383,11 @@ class ObservationRepository:
 
     @staticmethod
     def _current_scan_ids(target_id: str, component_id=None, source=None):
+        comparable_columns = _comparable_scope_columns()
         ranked = select(
             ScanRunDBModel.scan_id,
             func.row_number().over(
-                partition_by=[getattr(ScanRunDBModel, field) for field in COMPARABLE_SCOPE_FIELDS],
+                partition_by=comparable_columns,
                 order_by=(ScanRunDBModel.completed_at.desc(), ScanRunDBModel.scan_id.desc()),
             ).label("position"),
         ).where(
@@ -383,7 +396,7 @@ class ObservationRepository:
             ScanRunDBModel.is_complete.is_(True),
         )
         if component_id is not None:
-            ranked = ranked.where(ScanRunDBModel.component_id == component_id)
+            ranked = ranked.where(comparable_columns[0] == component_id)
         if source is not None:
             ranked = ranked.where(ScanRunDBModel.source == source)
         ranked = ranked.subquery()

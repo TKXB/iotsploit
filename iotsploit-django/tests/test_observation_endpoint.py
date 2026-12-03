@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+from types import SimpleNamespace
 
 import django
 import pytest
@@ -28,6 +29,7 @@ from iotsploit_django.adapters.django.observation_models import (  # noqa: E402
     initialize_observation_schema,
 )
 from iotsploit_django.adapters.django.observation_repository import ObservationRepository  # noqa: E402
+from iotsploit_django.adapters.django.target_models import TargetManager  # noqa: E402
 from iotsploit_django.adapters.sqlalchemy.database import create_sqlalchemy_db  # noqa: E402
 from iotsploit_django.view_handlers.observation_views import (  # noqa: E402
     delete_observation_facts,
@@ -73,8 +75,8 @@ def seeded(repo):
     return repo
 
 
-def fetch(target_id=TARGET):
-    request = RequestFactory().get("/api/get_current_observations/", {"target_id": target_id})
+def fetch(target_id=TARGET, **filters):
+    request = RequestFactory().get("/api/get_current_observations/", {"target_id": target_id, **filters})
     response = get_current_observations(request)
     return response.status_code, json.loads(response.content)
 
@@ -188,3 +190,88 @@ def test_clear_preserves_a_scan_completed_during_confirmation(repo):
     assert [record["scan_id"] for record in body["observations"]] == [new_scan]
     with repo._session_factory() as session:
         assert session.query(ObservationDBModel).filter_by(scan_id=superseded).count() == 1
+
+
+@pytest.fixture
+def uds_target(monkeypatch):
+    def component(component_id, address, **endpoint):
+        doip = {"host": "192.0.2.20", "logical_address": address, **endpoint}
+        return {"component_id": component_id, "facets": {"doip": doip}}
+
+    target = {
+        "components": [
+            component("c_gateway", 4096),
+            component("c_camera", 4097),
+            component("c_other_port", 4096, port=13401),
+            component("c_conflict_a", 4098),
+            component("c_conflict_b", 4098),
+            component("c_other_host", 4098, host="192.0.2.21"),
+            component("c_no_host", 4099, host=None),
+        ]
+    }
+    store = SimpleNamespace(get_target=lambda target_id: target if target_id == TARGET else None)
+    monkeypatch.setattr(TargetManager, "get_instance", lambda: store)
+
+
+def store_uds_probe(repo, address, component_id=None, *, port=13400, source="UDS Probe"):
+    scope = f"uds:probe:192.0.2.20:{port}:{address}"
+    scan_id = repo.start_scan(target_id=TARGET, source=source, scope_key=scope, component_id=component_id)
+    repo.complete_scan(scan_id, [
+        Fact(protocol="uds", subject_kind="service", subject_id="read_vin", observed_property="response"),
+        Fact(protocol="uds", subject_kind="self", observed_property="security:status", value="unavailable"),
+    ])
+    return scan_id
+
+
+@pytest.mark.parametrize(("address", "port", "expected"), [
+    (4096, 13400, "c_gateway"),
+    (4097, 13400, "c_camera"),
+    (4096, 13401, "c_other_port"),
+    (4096, 13402, None),
+    (4098, 13400, None),
+    (4099, 13400, None),
+    (4100, 13400, None),
+])
+def test_uds_probe_scope_attributes_every_fact_and_scan(repo, uds_target, address, port, expected):
+    scan_id = store_uds_probe(repo, address, "uds-probe", port=port)
+
+    status, body = fetch()
+
+    assert status == 200
+    assert len(body["scans"]) == 1
+    assert body["scans"][0]["component_id"] == expected
+    assert {item["subject_kind"] for item in body["observations"]} == {"service", "self"}
+    for item in body["observations"]:
+        assert item["scan_id"] == scan_id
+        assert item["source"] == "UDS Probe"
+        assert item["component_id"] == item["resolved_component_id"] == expected
+        assert item["attribution"] == ("inferred" if expected else "unclaimed")
+
+
+@pytest.mark.parametrize("newest_component", [None, "uds-probe"])
+def test_uds_probe_current_replaces_legacy_scope_in_either_order(repo, uds_target, newest_component):
+    other = store_uds_probe(repo, 4097)
+    legacy_unrelated = store_uds_probe(repo, 4096, "uds-probe", source="agent:uds-probe")
+    other_source = store_uds_probe(repo, 4096, source="agent:uds-probe")
+    older_component = "uds-probe" if newest_component is None else None
+    older = store_uds_probe(repo, 4096, older_component)
+    newest = store_uds_probe(repo, 4096, newest_component)
+
+    status, body = fetch(component_id="c_gateway")
+
+    assert status == 200
+    assert [scan["scan_id"] for scan in body["scans"]] == [newest]
+    assert [item["scan_id"] for item in body["observations"]] == [newest, newest]
+    assert [item["scan_id"] for item in fetch(component_id="uds-probe")[1]["observations"]] == [
+        legacy_unrelated, legacy_unrelated,
+    ]
+    assert {item.scan_id for item in repo.current(TARGET)} == {newest, other, legacy_unrelated, other_source}
+    assert {item.scan_id for item in repo.current(TARGET, component_id="uds-probe")} == {legacy_unrelated}
+
+    _, after_delete = delete_facts([item["fact_id"] for item in body["observations"]])
+
+    assert after_delete["deleted"] == 2
+    assert {item["scan_id"] for item in after_delete["observations"]} == {other, legacy_unrelated, other_source}
+    with repo._session_factory() as session:
+        assert session.query(ObservationDBModel).filter_by(scan_id=older).count() == 2
+        assert session.get(ScanRunDBModel, newest).component_id == newest_component

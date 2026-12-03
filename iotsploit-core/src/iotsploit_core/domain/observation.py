@@ -22,6 +22,10 @@ from pydantic import BaseModel, Field, JsonValue, model_validator
 # some addressable thing on it (a DID, a port, a CAN message).
 SUBJECT_SELF = "self"
 
+UDS_PROBE_SOURCE = "UDS Probe"
+UDS_PROBE_SCOPE_PREFIX = "uds:probe:"
+LEGACY_UDS_PROBE_COMPONENT_ID = "uds-probe"
+
 
 class ScanStatus(str, Enum):
     """Lifecycle of one scan scope.
