@@ -72,16 +72,24 @@ sets a flag your loop has to check.
 
 ## Which file to copy
 
-`demo/` is a gallery, one plugin per capability. Each is small, runs anywhere,
-and names the production plugin that does the same thing at scale.
+Run `exec Demo` in the shell or select **Demo** in the Control Panel. Choose
+one `mode` per run. The default, `async`, demonstrates progress and stopping
+with a timed sleep. Existing plugin groups that reference one of the old demo
+entries should use `Demo` with the corresponding `mode`. Stream runs use
+`stream_duration` for their duration in seconds.
 
-| To learn | Read | At scale |
+| Mode | Demonstrates | Implementation |
 |---|---|---|
-| Parameters, target reading, recording observations | `demo/observations.py` | `nmap_scan`, `uds/probe.py` |
-| `execute_async`, progress, cooperative `stop()` | `demo/async_run.py` | `serial/picocom_serial_reader.py` |
-| Operator prompts, every kind and every failure | `demo/interactive.py` | `uds/probe.py`, `canbus/live_capture.py` |
-| `REQUIRES`, the bounded privileged helper | `demo/privileged.py` | `ip_scan/ip_scan.py` |
-| Streaming live data to the UI | `demo/stream.py` | `canbus/live_capture.py` |
+| `async` | `execute_async`, progress logs, and cooperative `stop()` | `demo/async_run.py` |
+| `interactive` | Typed operator prompts and interaction failures | `demo/interactive.py` |
+| `observations` | Reading a target and recording the results of bounded TCP connections | `demo/observations.py` |
+| `privileged` | Checks against the local privileged helper. The virtual CAN operation is opt-in | `demo/privileged.py` |
+| `stream` | Live streaming with synthetic UART and CAN frames | `demo/stream.py` |
+
+A plugin with multiple execution paths can implement
+`get_execution_mode(parameters)`. Return `"sync"` for an immediate result,
+`"async"` for background work, or `"interactive"` to use the local prompt
+adapter when one is bound and the interactive queue otherwise.
 
 ## Reading the target
 
