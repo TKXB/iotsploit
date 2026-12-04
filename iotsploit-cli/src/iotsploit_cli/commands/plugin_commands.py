@@ -1,18 +1,66 @@
 #!/usr/bin/env python
 
+import json
+from dataclasses import asdict
+from pathlib import Path
+from subprocess import CalledProcessError
+
 import cmd2
 from cmd2 import ansi
 from .base_commands import BaseCommands
 from iotsploit_cli import output
+from iotsploit_cli.plugin_wheel import inspect_wheel, install_demo_wheel, uninstall_demo_wheel
 from iotsploit_core.core.exploit_spec import ExploitResult
 from iotsploit_django.tools.input_mgr import Input_Mgr
 from iotsploit_core.utils import iots_logger
 
 logger = iots_logger.get_logger(__name__)
 
+inspect_pkg_parser = cmd2.Cmd2ArgumentParser(description="Inspect local wheel metadata")
+inspect_pkg_parser.add_argument("wheel", type=Path)
+
+install_pkg_parser = cmd2.Cmd2ArgumentParser(description="Install the local IoTSploit demo wheel")
+install_pkg_parser.add_argument("wheel", type=Path)
+
+uninstall_pkg_parser = cmd2.Cmd2ArgumentParser(description="Uninstall the IoTSploit demo wheel")
+uninstall_pkg_parser.add_argument("distribution")
+
 
 class PluginCommands(BaseCommands):
     """Plugin-related commands for the SAT Shell"""
+
+    @cmd2.with_category("Plugin Commands")
+    @cmd2.with_argparser(inspect_pkg_parser)
+    def do_inspect_plugin_pkg(self, args):
+        """Display the metadata declared by a local wheel."""
+        try:
+            wheel = inspect_wheel(args.wheel)
+        except (OSError, ValueError) as exc:
+            self.perror(str(exc))
+        else:
+            self.poutput(json.dumps(asdict(wheel), indent=2))
+
+    @cmd2.with_category("Plugin Commands")
+    @cmd2.with_argparser(install_pkg_parser)
+    def do_install_plugin_pkg(self, args):
+        """Install the standalone demo wheel into the current environment."""
+        try:
+            install_demo_wheel(args.wheel)
+        except (OSError, ValueError) as exc:
+            self.perror(str(exc))
+        except CalledProcessError as exc:
+            self.perror(f"pip install failed with exit code {exc.returncode}.")
+
+    @cmd2.with_category("Plugin Commands")
+    @cmd2.with_argparser(uninstall_pkg_parser)
+    def do_uninstall_plugin_pkg(self, args):
+        """Remove the standalone demo distribution from the current environment."""
+        try:
+            uninstall_demo_wheel(args.distribution)
+        except (OSError, ValueError) as exc:
+            self.perror(str(exc))
+        except CalledProcessError as exc:
+            self.perror(f"pip uninstall failed with exit code {exc.returncode}.")
 
     def _show_plugin_result(self, name, success, message, data=None):
         """One result block: a marked headline, the message, then any data."""
@@ -21,7 +69,6 @@ class PluginCommands(BaseCommands):
         if message:
             self.poutput(f"  {message}")
         if data not in (None, "", {}, []):
-            import json
             for line in json.dumps(data, indent=2, default=str).splitlines():
                 self.poutput(f"  {line}")
 
