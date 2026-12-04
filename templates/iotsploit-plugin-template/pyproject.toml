@@ -1,7 +1,7 @@
 [tool.poetry]
 name = "iotsploit-demo-plugin"
-version = "0.1.0"
-description = "Standalone IoTSploit demo plugin"
+version = "0.2.0"
+description = "Interactive IoTSploit wheel demo"
 authors = ["IoTSploit Team <support@iotsploit.org>"]
 packages = [{ include = "iotsploit_demo_plugin", from = "src" }]
 
@@ -14,6 +14,9 @@ pytest = ">=8"
 
 [tool.poetry.scripts]
 iotsploit-demo = "iotsploit_demo_plugin:main"
+
+[tool.poetry.plugins."iotsploit.demo"]
+iotsploit-demo = "iotsploit_demo_plugin:run_demo"
 
 [build-system]
 requires = ["poetry-core>=1.8.0"]

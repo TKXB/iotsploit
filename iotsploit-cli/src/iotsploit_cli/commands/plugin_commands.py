@@ -9,8 +9,15 @@ import cmd2
 from cmd2 import ansi
 from .base_commands import BaseCommands
 from iotsploit_cli import output
-from iotsploit_cli.plugin_wheel import inspect_wheel, install_demo_wheel, uninstall_demo_wheel
+from iotsploit_cli.plugin_wheel import (
+    DEMO_NAME,
+    inspect_wheel,
+    install_demo_wheel,
+    installed_interactive_demo,
+    uninstall_demo_wheel,
+)
 from iotsploit_core.core.exploit_spec import ExploitResult
+from iotsploit_core.core.interaction_binding import current_interaction
 from iotsploit_django.tools.input_mgr import Input_Mgr
 from iotsploit_core.utils import iots_logger
 
@@ -76,8 +83,9 @@ class PluginCommands(BaseCommands):
     def do_list_plugins(self, arg):
         'List all available plugins'
         plugins = self.plugin_manager.list_plugins()
+        demo = installed_interactive_demo() if DEMO_NAME not in plugins else None
 
-        if not plugins:
+        if not plugins and demo is None:
             self.poutput("No plugins available.")
             return
 
@@ -92,8 +100,11 @@ class PluginCommands(BaseCommands):
                 output.available_mark(availability.available, availability.reason),
                 description,
             ])
+        if demo is not None:
+            rows.append([DEMO_NAME, output.available_mark(True), "Practice answering interactive prompts"])
+            available_count += 1
         self.poutput(output.table(["PLUGIN", "AVAILABLE", "DESCRIPTION"], rows, maximums=[None, None, 60]))
-        self.poutput(f"{len(plugins)} plugins · {available_count} available")
+        self.poutput(f"{len(rows)} plugins · {available_count} available")
 
     do_lsp = do_list_plugins
 
@@ -101,21 +112,36 @@ class PluginCommands(BaseCommands):
     def do_execute_plugin(self, arg):
         'Execute a specific plugin'
         plugins = self.plugin_manager.list_plugins()
+        demo = installed_interactive_demo() if DEMO_NAME not in plugins else None
+        choices = [*plugins, DEMO_NAME] if demo is not None else plugins
         
-        if not plugins:
+        if not choices:
             self.poutput("No plugins available to execute.")
             return
 
         if not arg:
             choice = Input_Mgr.Instance().single_choice(
                 "Please select a plugin to execute",
-                plugins
+                choices
             )
         else:
             # cmd2 hands us a Statement, not a str. It compares equal to its own
             # text but hashes a tuple containing a list, so using it as a dict
             # key later raises TypeError. Flatten it here.
             choice = str(arg).strip()
+
+        if demo is not None and choice == DEMO_NAME:
+            interaction = current_interaction()
+            if interaction is None:
+                self.perror("Interactive Wheel Demo needs an interactive shell.")
+                return
+            try:
+                result = demo.load()(interaction)
+            except Exception as exc:
+                self._show_plugin_result(DEMO_NAME, False, str(exc))
+            else:
+                self._show_plugin_result(DEMO_NAME, result.success, result.message, result.data)
+            return
 
         if choice not in plugins:
             self.perror(f"Plugin '{choice}' not found.")

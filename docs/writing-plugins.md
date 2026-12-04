@@ -9,7 +9,7 @@ either as an entry point — `iotsploit.exploit_plugins` or
 
 ## Package and share the demo plugin
 
-The standalone greeting in `templates/iotsploit-plugin-template/` is a Python
+The interactive demo in `templates/iotsploit-plugin-template/` is a Python
 wheel named `iotsploit-demo-plugin`. Build it with Poetry and share the
 `.whl` from the template's `dist/` directory.
 
@@ -24,16 +24,18 @@ prints the name, version, Python requirement, dependencies, and entry points
 from the archive metadata without importing the demo.
 
 ```text
-inspect_plugin_pkg dist/iotsploit_demo_plugin-0.1.0-py3-none-any.whl
-install_plugin_pkg dist/iotsploit_demo_plugin-0.1.0-py3-none-any.whl
+inspect_plugin_pkg dist/iotsploit_demo_plugin-0.2.0-py3-none-any.whl
+install_plugin_pkg dist/iotsploit_demo_plugin-0.2.0-py3-none-any.whl
+plugin list
+plugin run "Interactive Wheel Demo"
+uninstall_plugin_pkg iotsploit-demo-plugin
 ```
 
 Installation requires a compatible Python and an installed
-`iotsploit-core>=0.0.11,<0.1`. The installer accepts the demo distribution
-with its standalone console entry point and uses pip in the environment
-running the shell. Run `iotsploit-demo` from a terminal in that same
-environment to print the greeting. To remove it, run
-`uninstall_plugin_pkg iotsploit-demo-plugin` in the IoTSploit shell.
+`iotsploit-core>=0.0.11,<0.1`. If an older demo wheel is installed, uninstall
+it before installing the new one. The demo asks which sample scenario to run,
+how many records to summarize, and whether to proceed. The standalone
+`iotsploit-demo` command still prints the greeting.
 
 ## What a good plugin is
 

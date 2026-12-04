@@ -19,6 +19,9 @@ from packaging.version import Version
 DEMO_DIST = "iotsploit-demo-plugin"
 DEMO_ENTRY_POINT = "iotsploit-demo"
 DEMO_TARGET = "iotsploit_demo_plugin:main"
+DEMO_GROUP = "iotsploit.demo"
+INTERACTIVE_DEMO_TARGET = "iotsploit_demo_plugin:run_demo"
+DEMO_NAME = "Interactive Wheel Demo"
 
 
 @dataclass(frozen=True)
@@ -71,7 +74,8 @@ def inspect_wheel(path: Path) -> WheelMetadata:
 def install_demo_wheel(path: Path) -> None:
     wheel = inspect_wheel(path)
     expected_entries = {"console_scripts": {DEMO_ENTRY_POINT: DEMO_TARGET}}
-    if canonicalize_name(wheel.name) != DEMO_DIST or wheel.entry_points != expected_entries:
+    interactive_entries = {**expected_entries, DEMO_GROUP: {DEMO_ENTRY_POINT: INTERACTIVE_DEMO_TARGET}}
+    if canonicalize_name(wheel.name) != DEMO_DIST or wheel.entry_points not in (expected_entries, interactive_entries):
         raise ValueError(f"Expected the {DEMO_DIST} wheel with its standalone {DEMO_ENTRY_POINT} entry point.")
 
     environment = default_environment()
@@ -99,6 +103,16 @@ def install_demo_wheel(path: Path) -> None:
     subprocess.run(
         [sys.executable, "-m", "pip", "install", "--no-deps", str(path.resolve())], check=True
     )
+
+
+def installed_interactive_demo() -> metadata.EntryPoint | None:
+    """Find the named interactive demo in its installed distribution metadata."""
+    try:
+        distribution = metadata.distribution(DEMO_DIST)
+    except metadata.PackageNotFoundError:
+        return None
+    candidates = distribution.entry_points.select(group=DEMO_GROUP, name=DEMO_ENTRY_POINT)
+    return next((entry for entry in candidates if entry.value == INTERACTIVE_DEMO_TARGET), None)
 
 
 def uninstall_demo_wheel(distribution: str) -> None:
