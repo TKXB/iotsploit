@@ -255,6 +255,7 @@ orphan files, unused assets.
 - [x] Python: `ruff --select F401,F811,F841` (or `vulture`) across all modules; remove unused imports/vars (−220 LOC)
 - [x] Python: find & remove dead functions/classes (grep for zero references) (−71 LOC)
 - [x] Python: delete obviously stale scripts/`obd_test.py`-style scratch files after confirming they're unused (−795 LOC)
+- [x] Python: remove the unreferenced legacy audit report workflow and its Markdown renderer (−609 production LOC)
 - [~] Flutter: `flutter analyze` → remove unused imports, dead code, unused fields
 - [ ] Flutter: remove unused assets/widgets (cross-check `pubspec.yaml` asset list vs. references)
 - [ ] Remove stale root-level docs/plans that are already completed (coordinate; don't delete active ones)
@@ -319,6 +320,18 @@ behavior. Implement one independently verifiable resource or responsibility at a
 facades, shared request/frame/manager logic was deduplicated, and route/response/architecture
 contracts were added. The full Python test gate is green: Ruff passes and all 28 tests pass.
 Flutter baseline remains red as documented in the pending Phase 1 decision plan below.
+
+### December 2026 Python cleanup on `dev`
+
+TKX-274 removed the legacy audit report lifecycle and Markdown/HTML report generator. The
+shell console handler and per-step log capture still use `Report_Mgr`. The tests for the deleted
+report tree and the unused Mistune dependency were removed.
+
+For this pass, the `938f9b92` base had 70,370 tracked Python lines under package `src/`
+directories, excluding tests and migrations. The cleanup reduced that count to 69,761
+(−609, or 0.87%). A 20% reduction from this base would require 13,465 more lines. This
+measurement uses a current production-only baseline and the dashboard below records the
+historical optimization branch.
 
 ### Progress dashboard
 

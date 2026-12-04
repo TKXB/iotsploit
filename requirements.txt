@@ -38,7 +38,6 @@ markdown-it-py==3.0.0
 MarkupSafe==2.1.5
 mdit-py-plugins==0.4.1
 mdurl==0.1.2
-mistune==3.0.2
 oauthlib==3.2.2
 packaging==23.2
 paramiko==3.4.0
