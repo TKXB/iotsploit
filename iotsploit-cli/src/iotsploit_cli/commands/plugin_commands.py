@@ -10,11 +10,10 @@ from cmd2 import ansi
 from .base_commands import BaseCommands
 from iotsploit_cli import output
 from iotsploit_cli.plugin_wheel import (
-    DEMO_NAME,
     inspect_wheel,
-    install_demo_wheel,
-    installed_interactive_demo,
-    uninstall_demo_wheel,
+    install_local_wheel,
+    installed_local_plugins,
+    uninstall_local_wheel,
 )
 from iotsploit_core.core.exploit_spec import ExploitResult
 from iotsploit_core.core.interaction_binding import current_interaction
@@ -26,10 +25,10 @@ logger = iots_logger.get_logger(__name__)
 inspect_pkg_parser = cmd2.Cmd2ArgumentParser(description="Inspect local wheel metadata")
 inspect_pkg_parser.add_argument("wheel", type=Path)
 
-install_pkg_parser = cmd2.Cmd2ArgumentParser(description="Install the local IoTSploit demo wheel")
+install_pkg_parser = cmd2.Cmd2ArgumentParser(description="Install a local IoTSploit plugin wheel")
 install_pkg_parser.add_argument("wheel", type=Path)
 
-uninstall_pkg_parser = cmd2.Cmd2ArgumentParser(description="Uninstall the IoTSploit demo wheel")
+uninstall_pkg_parser = cmd2.Cmd2ArgumentParser(description="Uninstall a local IoTSploit plugin wheel")
 uninstall_pkg_parser.add_argument("distribution")
 
 
@@ -50,9 +49,9 @@ class PluginCommands(BaseCommands):
     @cmd2.with_category("Plugin Commands")
     @cmd2.with_argparser(install_pkg_parser)
     def do_install_plugin_pkg(self, args):
-        """Install the standalone demo wheel into the current environment."""
+        """Install a local plugin wheel into the current environment."""
         try:
-            install_demo_wheel(args.wheel)
+            install_local_wheel(args.wheel, self.plugin_manager.list_plugins())
         except (OSError, ValueError) as exc:
             self.perror(str(exc))
         except CalledProcessError as exc:
@@ -61,9 +60,9 @@ class PluginCommands(BaseCommands):
     @cmd2.with_category("Plugin Commands")
     @cmd2.with_argparser(uninstall_pkg_parser)
     def do_uninstall_plugin_pkg(self, args):
-        """Remove the standalone demo distribution from the current environment."""
+        """Remove a local plugin distribution from the current environment."""
         try:
-            uninstall_demo_wheel(args.distribution)
+            uninstall_local_wheel(args.distribution)
         except (OSError, ValueError) as exc:
             self.perror(str(exc))
         except CalledProcessError as exc:
@@ -83,9 +82,9 @@ class PluginCommands(BaseCommands):
     def do_list_plugins(self, arg):
         'List all available plugins'
         plugins = self.plugin_manager.list_plugins()
-        demo = installed_interactive_demo() if DEMO_NAME not in plugins else None
+        local_names = [name for name in installed_local_plugins() if name not in plugins]
 
-        if not plugins and demo is None:
+        if not plugins and not local_names:
             self.poutput("No plugins available.")
             return
 
@@ -100,9 +99,9 @@ class PluginCommands(BaseCommands):
                 output.available_mark(availability.available, availability.reason),
                 description,
             ])
-        if demo is not None:
-            rows.append([DEMO_NAME, output.available_mark(True), "Practice answering interactive prompts"])
-            available_count += 1
+        for name in local_names:
+            rows.append([name, output.available_mark(True), "Installed local plugin"])
+        available_count += len(local_names)
         self.poutput(output.table(["PLUGIN", "AVAILABLE", "DESCRIPTION"], rows, maximums=[None, None, 60]))
         self.poutput(f"{len(rows)} plugins · {available_count} available")
 
@@ -112,8 +111,8 @@ class PluginCommands(BaseCommands):
     def do_execute_plugin(self, arg):
         'Execute a specific plugin'
         plugins = self.plugin_manager.list_plugins()
-        demo = installed_interactive_demo() if DEMO_NAME not in plugins else None
-        choices = [*plugins, DEMO_NAME] if demo is not None else plugins
+        local_plugins = installed_local_plugins()
+        choices = [*plugins, *(name for name in local_plugins if name not in plugins)]
         
         if not choices:
             self.poutput("No plugins available to execute.")
@@ -130,17 +129,17 @@ class PluginCommands(BaseCommands):
             # key later raises TypeError. Flatten it here.
             choice = str(arg).strip()
 
-        if demo is not None and choice == DEMO_NAME:
+        if choice not in plugins and choice in local_plugins:
             interaction = current_interaction()
             if interaction is None:
-                self.perror("Interactive Wheel Demo needs an interactive shell.")
+                self.perror(f"{choice} needs an interactive shell.")
                 return
             try:
-                result = demo.load()(interaction)
+                result = local_plugins[choice].load()(interaction)
             except Exception as exc:
-                self._show_plugin_result(DEMO_NAME, False, str(exc))
+                self._show_plugin_result(choice, False, str(exc))
             else:
-                self._show_plugin_result(DEMO_NAME, result.success, result.message, result.data)
+                self._show_plugin_result(choice, result.success, result.message, result.data)
             return
 
         if choice not in plugins:

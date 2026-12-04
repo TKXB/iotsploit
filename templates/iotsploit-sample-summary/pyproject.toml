@@ -1,0 +1,17 @@
+[tool.poetry]
+name = "iotsploit-sample-summary"
+version = "0.1.0"
+description = "Summarize bundled sample records offline"
+authors = ["IoTSploit Team <support@iotsploit.org>"]
+packages = [{ include = "iotsploit_sample_summary", from = "src" }]
+
+[tool.poetry.dependencies]
+python = ">=3.10,<4.0"
+iotsploit-core = ">=0.0.11,<0.1"
+
+[tool.poetry.plugins."iotsploit.demo"]
+sample-summary = "iotsploit_sample_summary:run"
+
+[build-system]
+requires = ["poetry-core>=1.8.0"]
+build-backend = "poetry.core.masonry.api"

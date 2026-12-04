@@ -37,6 +37,31 @@ it before installing the new one. The demo asks which sample scenario to run,
 how many records to summarize, and whether to proceed. The standalone
 `iotsploit-demo` command still prints the greeting.
 
+### Package another local demo or offline utility
+
+The example in `templates/iotsploit-sample-summary/` packages a utility that
+summarizes a bundled JSON sample. Give the distribution its own Python package
+name, declare supported Python and Core versions, and register one entry point
+under `iotsploit.demo`. The entry point name is its CLI ID. Use lower-case
+letters, digits, dots, underscores, or hyphens, starting with a letter or digit.
+The entry point callable takes the terminal interaction adapter and returns an
+`ExploitResult` with a status, message, and data. Use the adapter when the
+utility needs prompts.
+
+From the repository root, build the sample with
+`poetry -C templates/iotsploit-sample-summary build --format wheel`. In the
+IoTSploit shell started from that same directory, run:
+
+```text
+install_plugin_pkg templates/iotsploit-sample-summary/dist/iotsploit_sample_summary-0.1.0-py3-none-any.whl
+plugin list
+plugin run sample-summary
+uninstall_plugin_pkg iotsploit-sample-summary
+```
+
+Each wheel is installed and removed independently. Use the distribution name
+for uninstall and the entry point ID for `plugin run`.
+
 ## What a good plugin is
 
 1. Answers one question, reusing the drivers, protocol packages, and privileged
