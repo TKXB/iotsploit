@@ -28,7 +28,6 @@ def test_device_driver_manager_is_built_only_in_composition_roots():
     repo_root = pathlib.Path(__file__).resolve().parents[2]
     allowed = {
         "iotsploit-django/src/iotsploit_django/composition_root/core_container.py",
-        "iotsploit-mcp/src/iotsploit_mcp/composition_root.py",
     }
 
     builders = set()
