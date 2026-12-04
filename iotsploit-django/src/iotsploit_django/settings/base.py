@@ -15,6 +15,8 @@ BASE_DIR = Path(__file__).resolve().parents[3]
 SECRET_KEY = "dev-secret-key-change-me"
 DEBUG = True
 ALLOWED_HOSTS = ["*"]
+if os.getenv("IOTSPLOIT_TRUST_PROXY_HTTPS") == "1":
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 
 LANGUAGE_CODE = "zh-hans"
 TIME_ZONE = "Asia/Shanghai"

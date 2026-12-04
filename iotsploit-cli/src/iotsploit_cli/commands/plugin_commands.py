@@ -9,7 +9,7 @@ import cmd2
 from cmd2 import ansi
 from .base_commands import BaseCommands
 from iotsploit_cli import output
-from iotsploit_cli.plugin_wheel import (
+from iotsploit_django.adapters.plugin_wheel import (
     inspect_wheel,
     install_local_wheel,
     installed_local_plugins,

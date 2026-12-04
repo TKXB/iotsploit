@@ -30,5 +30,34 @@ All processes in distributed mode must use the same database path. Containers
 set `IOTSPLOIT_DATABASE_PATH=/app/data/db.sqlite3` on their shared data volume.
 
 Production settings require `SECRET_KEY`, `ALLOWED_HOSTS`, and
-`CORS_ALLOWED_ORIGINS`. The HTTP API has no authentication of its own, so bind
-daphne to loopback and put access control in front of it.
+`CORS_ALLOWED_ORIGINS`. Most HTTP routes rely on external access control. Bind Daphne to loopback
+and put access control in front of it.
+
+## Managing the TKX-280 examples from Flutter
+
+Stage these published TKX-280 attachments in a server-side directory readable
+by the Django service:
+
+- `iotsploit_demo_plugin-0.2.0-py3-none-any.whl`
+- `iotsploit_sample_summary-0.1.0-py3-none-any.whl`
+
+Set `IOTSPLOIT_PLUGIN_PACKAGES_DIR` to that directory and
+`IOTSPLOIT_PLUGIN_PACKAGES_TOKEN` to a high-entropy administrator token on the
+Django host. The service's Python environment must be writable by the service
+account. The API checks each staged wheel against its published SHA-256 and
+checks Python, IoTSploit Core, and dependency versions before installing.
+Installation and removal affect the Django service's Python environment.
+
+Serve Django over HTTPS. If a reverse proxy terminates TLS, set
+`IOTSPLOIT_TRUST_PROXY_HTTPS=1` only when the proxy is the sole route to Django
+and strips incoming `X-Forwarded-Proto` headers before setting its own.
+
+Launch Flutter desktop with the same `IOTSPLOIT_PLUGIN_PACKAGES_TOKEN` and set
+`IOTSPLOIT_PLUGIN_PACKAGES_URL` to the exact HTTPS backend URL from Server
+Connection. The package manager sends the credential only to that backend.
+The Plugins page's **Manage packages** dialog shows the backend and identifies
+the package and version before applying a change.
+
+The routes under `/api/plugin_packages/` use this bearer credential. GET the
+collection to list examples or `<package-id>/` to review one. POST to
+`<package-id>/install/` or `<package-id>/uninstall/` to change its state.

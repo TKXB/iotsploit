@@ -8,7 +8,7 @@ from zipfile import ZipFile
 import cmd2
 import pytest
 
-from iotsploit_cli import plugin_wheel
+from iotsploit_django.adapters import plugin_wheel
 from iotsploit_cli.commands import plugin_commands
 from iotsploit_cli.commands.plugin_commands import PluginCommands
 from iotsploit_cli.commands.resource_commands import ResourceCommands

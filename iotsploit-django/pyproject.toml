@@ -29,6 +29,7 @@ iotsploit-core = "*"
 iotsploit-priv = "*"
 iotsploit-protocols = "*"
 iotsploit-platforms = { version = "*", optional = true }
+packaging = ">=23.2"
 Django = ">=4.2,<5.0"
 channels = ">=4.0"
 celery = { version = ">=5.3", optional = true }

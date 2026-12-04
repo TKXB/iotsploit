@@ -107,8 +107,7 @@ def _plugin_label(plugin_id: str) -> str:
     return DEMO_NAME if plugin_id == DEMO_ENTRY_POINT else plugin_id
 
 
-def install_local_wheel(path: Path, existing_plugin_names: Collection[str] = ()) -> None:
-    wheel = inspect_wheel(path)
+def validate_local_wheel(wheel: WheelMetadata, existing_plugin_names: Collection[str] = ()) -> None:
     plugin_id = _local_plugin_id(wheel.name, wheel.entry_points)
     if plugin_id is None and not _is_greeting_wheel(wheel.name, wheel.entry_points):
         raise ValueError(f"Expected one {LOCAL_PLUGIN_GROUP} plugin entry point.")
@@ -145,6 +144,10 @@ def install_local_wheel(path: Path, existing_plugin_names: Collection[str] = ())
         pass
     else:
         raise ValueError(f"Distribution {wheel.name} is already installed.")
+
+
+def install_local_wheel(path: Path, existing_plugin_names: Collection[str] = ()) -> None:
+    validate_local_wheel(inspect_wheel(path), existing_plugin_names)
     subprocess.run(
         [sys.executable, "-m", "pip", "install", "--no-deps", str(path.resolve())], check=True
     )
