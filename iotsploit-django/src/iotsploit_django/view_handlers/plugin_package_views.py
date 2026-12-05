@@ -117,6 +117,7 @@ def _describe(package_id, example):
         "name": example.name,
         "distribution": example.distribution,
         "version": example.version,
+        "sha256": example.digest,
         "state": _state(example),
     }
 

@@ -71,5 +71,8 @@ The Plugins page's **Manage packages** dialog shows the backend and identifies
 the package and version before applying a change.
 
 The routes under `/api/plugin_packages/` use this bearer credential. GET the
-collection to list examples or `<package-id>/` to review one. POST to
+collection to list examples and their SHA-256 fingerprints, or
+`<package-id>/` to review one. Flutter reads the operator's chosen wheel
+locally and matches its fingerprint to that list before asking the server
+to install its staged copy. POST to
 `<package-id>/install/` or `<package-id>/uninstall/` to change its state.

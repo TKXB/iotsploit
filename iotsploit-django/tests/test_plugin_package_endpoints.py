@@ -42,6 +42,8 @@ def test_list_and_unknown_package(client):
     assert {entry["id"] for entry in response.json()["packages"]} == {
         "sample-summary", "interactive-wheel-demo",
     }
+    for entry in response.json()["packages"]:
+        assert entry["sha256"] == packages._EXAMPLES[entry["id"]].digest
     response = client.post(_ROOT + "unlisted/install/", secure=True, **_AUTH)
     assert response.status_code == 404
 
