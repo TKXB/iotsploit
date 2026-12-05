@@ -1,10 +1,13 @@
-"""Inspect and manage wheels for local IoTSploit demos and offline utilities."""
+"""Inspect and manage user-authored IoTSploit plugin wheels."""
 
+from __future__ import annotations
+
+import importlib
 import re
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from configparser import ConfigParser, Error as ConfigError
 from dataclasses import dataclass
 from email import policy
@@ -19,19 +22,28 @@ from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name, parse_wheel_filename
 from packaging.version import Version
 
-DEMO_DIST = "iotsploit-demo-plugin"
-DEMO_ENTRY_POINT = "iotsploit-demo"
-DEMO_TARGET = "iotsploit_demo_plugin:main"
 LOCAL_PLUGIN_GROUP = "iotsploit.demo"
-INTERACTIVE_DEMO_TARGET = "iotsploit_demo_plugin:run_demo"
-DEMO_NAME = "Interactive Wheel Demo"
-GREETING_ENTRIES = {"console_scripts": {DEMO_ENTRY_POINT: DEMO_TARGET}}
-INTERACTIVE_DEMO_ENTRIES = {
-    **GREETING_ENTRIES,
-    LOCAL_PLUGIN_GROUP: {DEMO_ENTRY_POINT: INTERACTIVE_DEMO_TARGET},
-}
-PLUGIN_ID = re.compile(r"[a-z0-9][a-z0-9_.-]*")
-PLUGIN_TARGET = re.compile(r"[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*:[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*")
+EXPLOIT_PLUGIN_GROUP = "iotsploit.exploit_plugins"
+PLUGIN_GROUPS = (EXPLOIT_PLUGIN_GROUP, LOCAL_PLUGIN_GROUP)
+ALLOWED_EXTRA_GROUPS = frozenset({"console_scripts"})
+BUILT_IN_DISTRIBUTIONS = frozenset(
+    {
+        "iotsploit-core",
+        "iotsploit-django",
+        "iotsploit-cli",
+        "iotsploit-exploits",
+        "iotsploit-drivers",
+        "iotsploit-platforms",
+        "iotsploit-protocols",
+        "iotsploit-mcp",
+        "iotsploit-priv",
+    }
+)
+MAX_WHEEL_BYTES = 32 * 1024 * 1024
+PLUGIN_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
+PLUGIN_TARGET = re.compile(
+    r"[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*:[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*"
+)
 
 
 @dataclass(frozen=True)
@@ -41,21 +53,35 @@ class WheelMetadata:
     requires_python: str | None
     requires_dist: list[str]
     entry_points: dict[str, dict[str, str]]
+    summary: str = ""
+    author: str = ""
+    license: str = ""
+
+
+def _header_value(message, *keys: str) -> str:
+    for key in keys:
+        value = message.get(key)
+        if value and value.strip():
+            return value.strip()
+    return ""
 
 
 def inspect_wheel(path: Path) -> WheelMetadata:
-    """Read distribution metadata directly from the archive."""
+    """Read distribution metadata directly from the archive without importing code."""
     filename_name, filename_version, _, _ = parse_wheel_filename(path.name)
     try:
         with ZipFile(path) as wheel:
             metadata_files = [
-                name for name in wheel.namelist()
+                name
+                for name in wheel.namelist()
                 if name.endswith(".dist-info/METADATA") and name.count("/") == 1
             ]
             if len(metadata_files) != 1:
                 raise ValueError("Expected one top-level .dist-info/METADATA file.")
             metadata_file = metadata_files[0]
-            message = BytesParser(policy=policy.default).parsebytes(wheel.read(metadata_file))
+            message = BytesParser(policy=policy.default).parsebytes(
+                wheel.read(metadata_file)
+            )
             entry_file = Path(metadata_file).with_name("entry_points.txt").as_posix()
             entries = ConfigParser(interpolation=None, delimiters=("=",))
             entries.optionxform = str
@@ -67,8 +93,10 @@ def inspect_wheel(path: Path) -> WheelMetadata:
     name = message.get("Name")
     version = message.get("Version")
     if (
-        not name or canonicalize_name(name) != filename_name
-        or not version or Version(version) != filename_version
+        not name
+        or canonicalize_name(name) != filename_name
+        or not version
+        or Version(version) != filename_version
     ):
         raise ValueError("Wheel filename and distribution metadata do not match.")
 
@@ -78,48 +106,71 @@ def inspect_wheel(path: Path) -> WheelMetadata:
         requires_python=message.get("Requires-Python"),
         requires_dist=message.get_all("Requires-Dist", []),
         entry_points={group: dict(entries[group]) for group in entries.sections()},
+        summary=_header_value(message, "Summary"),
+        author=_header_value(message, "Author", "Author-email"),
+        license=_header_value(message, "License", "License-Expression"),
     )
 
 
-def _local_plugin_id(name: str, entries: dict[str, dict[str, str]]) -> str | None:
-    if canonicalize_name(name) == DEMO_DIST:
-        return DEMO_ENTRY_POINT if entries == INTERACTIVE_DEMO_ENTRIES else None
-    if entries.keys() != {LOCAL_PLUGIN_GROUP} or len(entries[LOCAL_PLUGIN_GROUP]) != 1:
-        return None
-    plugin_id, target = next(iter(entries[LOCAL_PLUGIN_GROUP].items()))
-    if plugin_id != DEMO_ENTRY_POINT and PLUGIN_ID.fullmatch(plugin_id) and PLUGIN_TARGET.fullmatch(target):
-        return plugin_id
-    return None
-
-
-def _distribution_entries(distribution: metadata.Distribution) -> dict[str, dict[str, str]]:
+def _distribution_entries(
+    distribution: metadata.Distribution,
+) -> dict[str, dict[str, str]]:
     groups: dict[str, dict[str, str]] = {}
     for entry in distribution.entry_points:
         groups.setdefault(entry.group, {})[entry.name] = entry.value
     return groups
 
 
-def _is_greeting_wheel(name: str, entries: dict[str, dict[str, str]]) -> bool:
-    return canonicalize_name(name) == DEMO_DIST and entries == GREETING_ENTRIES
+def plugin_entry_points(
+    name: str, entries: dict[str, dict[str, str]]
+) -> list[tuple[str, str, str]]:
+    """Return validated `(group, entry_name, target)` entries for a user plugin wheel."""
+    try:
+        canonical = canonicalize_name(name, validate=True)
+    except Exception:
+        return []
+    if canonical in BUILT_IN_DISTRIBUTIONS:
+        return []
+    allowed_groups = set(PLUGIN_GROUPS) | ALLOWED_EXTRA_GROUPS
+    if not set(entries.keys()).issubset(allowed_groups):
+        return []
+    found: list[tuple[str, str, str]] = []
+    for group in PLUGIN_GROUPS:
+        for entry_name, target in entries.get(group, {}).items():
+            if not (PLUGIN_ID.fullmatch(entry_name) and PLUGIN_TARGET.fullmatch(target)):
+                return []
+            found.append((group, entry_name, target))
+    return found
 
 
-def _plugin_label(plugin_id: str) -> str:
-    return DEMO_NAME if plugin_id == DEMO_ENTRY_POINT else plugin_id
+def validate_local_wheel(
+    wheel: WheelMetadata, existing_plugin_names: Collection[str] = ()
+) -> None:
+    canonical = canonicalize_name(wheel.name)
+    if canonical in BUILT_IN_DISTRIBUTIONS:
+        raise ValueError(f"Cannot install over built-in package {wheel.name}.")
 
-
-def validate_local_wheel(wheel: WheelMetadata, existing_plugin_names: Collection[str] = ()) -> None:
-    plugin_id = _local_plugin_id(wheel.name, wheel.entry_points)
-    if plugin_id is None and not _is_greeting_wheel(wheel.name, wheel.entry_points):
-        raise ValueError(f"Expected one {LOCAL_PLUGIN_GROUP} plugin entry point.")
+    plugin_eps = plugin_entry_points(wheel.name, wheel.entry_points)
+    if not plugin_eps:
+        raise ValueError(
+            f"Expected at least one {EXPLOIT_PLUGIN_GROUP} or {LOCAL_PLUGIN_GROUP} entry point."
+        )
 
     environment = default_environment()
-    if not wheel.requires_python or environment["python_full_version"] not in SpecifierSet(wheel.requires_python):
-        raise ValueError(f"Wheel requires Python {wheel.requires_python or '(unspecified)'}.")
+    if not wheel.requires_python or environment[
+        "python_full_version"
+    ] not in SpecifierSet(wheel.requires_python):
+        raise ValueError(
+            f"Wheel requires Python {wheel.requires_python or '(unspecified)'}."
+        )
+
     marker_environment = {**environment, "extra": ""}
     requires_core = False
     for declaration in wheel.requires_dist:
         requirement = Requirement(declaration)
-        if requirement.marker and not requirement.marker.evaluate(environment=marker_environment):
+        if requirement.marker and not requirement.marker.evaluate(
+            environment=marker_environment
+        ):
             continue
         if canonicalize_name(requirement.name) == "iotsploit-core":
             requires_core = bool(requirement.specifier)
@@ -127,17 +178,32 @@ def validate_local_wheel(wheel: WheelMetadata, existing_plugin_names: Collection
             installed_version = metadata.version(requirement.name)
         except metadata.PackageNotFoundError:
             raise ValueError(f"Missing dependency {requirement}.") from None
-        if requirement.url or requirement.extras or installed_version not in requirement.specifier:
-            raise ValueError(f"Unsatisfied dependency {requirement} (installed: {installed_version}).")
+        if (
+            requirement.url
+            or requirement.extras
+            or installed_version not in requirement.specifier
+        ):
+            raise ValueError(
+                f"Unsatisfied dependency {requirement} (installed: {installed_version})."
+            )
     if not requires_core:
-        raise ValueError("The wheel must declare an iotsploit-core version requirement.")
+        raise ValueError(
+            "The wheel must declare an iotsploit-core version requirement."
+        )
 
-    if plugin_id is not None and _plugin_label(plugin_id) in existing_plugin_names:
-        raise ValueError(f"Plugin name {_plugin_label(plugin_id)} is already in use.")
+    existing_names = set(existing_plugin_names)
+    for group, entry_name, _target in plugin_eps:
+        if entry_name in existing_names:
+            raise ValueError(f"Plugin name {entry_name} is already in use.")
+        if metadata.entry_points(group=group, name=entry_name):
+            raise ValueError(f"Entry point {entry_name} is already installed.")
     for group, entries in wheel.entry_points.items():
-        for name in entries:
-            if metadata.entry_points(group=group, name=name):
-                raise ValueError(f"Entry point {name} is already installed.")
+        if group in PLUGIN_GROUPS:
+            continue
+        for entry_name in entries:
+            if metadata.entry_points(group=group, name=entry_name):
+                raise ValueError(f"Entry point {entry_name} is already installed.")
+
     try:
         metadata.version(wheel.name)
     except metadata.PackageNotFoundError:
@@ -146,34 +212,171 @@ def validate_local_wheel(wheel: WheelMetadata, existing_plugin_names: Collection
         raise ValueError(f"Distribution {wheel.name} is already installed.")
 
 
-def install_local_wheel(path: Path, existing_plugin_names: Collection[str] = ()) -> None:
-    validate_local_wheel(inspect_wheel(path), existing_plugin_names)
-    subprocess.run(
-        [sys.executable, "-m", "pip", "install", "--no-deps", str(path.resolve())], check=True
-    )
+def describe_wheel_metadata(
+    wheel: WheelMetadata,
+    *,
+    sha256: str | None = None,
+    compatible: bool | None = None,
+    reason: str | None = None,
+) -> dict:
+    """Format parsed wheel metadata into a JSON-serializable package payload."""
+    canonical = canonicalize_name(wheel.name)
+    eps = plugin_entry_points(wheel.name, wheel.entry_points)
+    entry_list = [
+        {"group": group, "name": entry_name, "target": target}
+        for group, entry_name, target in eps
+    ]
+    plugin_names = [entry_name for _, entry_name, _ in eps]
+    display_name = plugin_names[0] if len(plugin_names) == 1 else wheel.name
+    payload = {
+        "distribution": canonical,
+        "name": display_name,
+        "version": wheel.version,
+        "summary": wheel.summary,
+        "author": wheel.author,
+        "license": wheel.license,
+        "requires_python": wheel.requires_python,
+        "requires_dist": list(wheel.requires_dist),
+        "plugins": plugin_names,
+        "entry_points": entry_list,
+    }
+    if sha256 is not None:
+        payload["sha256"] = sha256
+    if compatible is not None:
+        payload["compatible"] = compatible
+        payload["reason"] = reason
+    return payload
+
+
+def _describe_distribution(
+    distribution: metadata.Distribution,
+    *,
+    plugin_name_map: Mapping[str, str] | None = None,
+) -> dict | None:
+    meta = distribution.metadata
+    raw_name = (meta.get("Name") or "").strip()
+    if not raw_name:
+        return None
+    entries = _distribution_entries(distribution)
+    eps = plugin_entry_points(raw_name, entries)
+    if not eps:
+        return None
+    canonical = canonicalize_name(raw_name)
+    name_map = plugin_name_map or {}
+    plugin_names: list[str] = []
+    entry_list: list[dict[str, str]] = []
+    for group, entry_name, target in eps:
+        if group == EXPLOIT_PLUGIN_GROUP:
+            dotted = target.replace(":", ".", 1)
+            resolved = name_map.get(dotted, entry_name)
+        else:
+            resolved = entry_name
+        plugin_names.append(resolved)
+        entry_list.append({"group": group, "name": entry_name, "target": target})
+    display_name = plugin_names[0] if len(plugin_names) == 1 else raw_name
+    return {
+        "distribution": canonical,
+        "name": display_name,
+        "version": distribution.version,
+        "summary": _header_value(meta, "Summary"),
+        "author": _header_value(meta, "Author", "Author-email"),
+        "license": _header_value(meta, "License", "License-Expression"),
+        "requires_python": meta.get("Requires-Python"),
+        "requires_dist": list(meta.get_all("Requires-Dist") or []),
+        "plugins": plugin_names,
+        "entry_points": entry_list,
+        "state": "installed",
+    }
+
+
+def installed_plugin_packages(
+    *, plugin_name_map: Mapping[str, str] | None = None
+) -> list[dict]:
+    """List installed user plugin distributions purely from Python package metadata."""
+    importlib.invalidate_caches()
+    by_dist: dict[str, dict] = {}
+    for distribution in metadata.distributions():
+        described = _describe_distribution(distribution, plugin_name_map=plugin_name_map)
+        if described is not None:
+            by_dist.setdefault(described["distribution"], described)
+    return sorted(by_dist.values(), key=lambda pkg: (pkg["name"].lower(), pkg["distribution"]))
 
 
 def installed_local_plugins() -> dict[str, metadata.EntryPoint]:
-    """List unambiguous local plugin entry points without importing their code."""
+    """List unambiguous local `iotsploit.demo` entry points without importing their code."""
+    importlib.invalidate_caches()
     candidates = metadata.entry_points(group=LOCAL_PLUGIN_GROUP)
     counts = Counter(entry.name for entry in candidates)
-    plugins = {}
+    plugins: dict[str, metadata.EntryPoint] = {}
     for entry in candidates:
         if counts[entry.name] != 1 or entry.dist is None:
             continue
+        raw_name = (entry.dist.metadata.get("Name") or "").strip()
         entries = _distribution_entries(entry.dist)
-        if _local_plugin_id(entry.dist.metadata.get("Name", ""), entries) == entry.name:
-            plugins[_plugin_label(entry.name)] = entry
+        valid_eps = plugin_entry_points(raw_name, entries)
+        if any(group == LOCAL_PLUGIN_GROUP and name == entry.name for group, name, _ in valid_eps):
+            plugins[entry.name] = entry
     return plugins
 
 
-def uninstall_local_wheel(distribution: str) -> None:
+def _top_level_modules(distribution: metadata.Distribution) -> set[str]:
+    modules: set[str] = set()
+    top_level = distribution.read_text("top_level.txt")
+    if top_level:
+        for line in top_level.splitlines():
+            mod = line.strip()
+            if mod:
+                modules.add(mod)
+    for file in distribution.files or ():
+        parts = file.parts
+        if not parts:
+            continue
+        head = parts[0]
+        if head.endswith((".dist-info", ".data")) or head == "__pycache__":
+            continue
+        if len(parts) == 1 and head.endswith(".py"):
+            modules.add(Path(head).stem)
+        elif len(parts) > 1 and head.isidentifier():
+            modules.add(head)
+    return modules
+
+
+def _purge_modules(roots: Collection[str]) -> None:
+    if not roots:
+        return
+    prefixes = tuple(f"{root}." for root in roots)
+    for mod_name in list(sys.modules):
+        if mod_name in roots or mod_name.startswith(prefixes):
+            sys.modules.pop(mod_name, None)
+
+
+def install_local_wheel(
+    path: Path, existing_plugin_names: Collection[str] = ()
+) -> WheelMetadata:
+    wheel = inspect_wheel(path)
+    validate_local_wheel(wheel, existing_plugin_names)
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--no-deps", str(path.resolve())],
+        check=True,
+    )
+    importlib.invalidate_caches()
+    return wheel
+
+
+def uninstall_local_wheel(distribution: str) -> str:
     name = canonicalize_name(distribution, validate=True)
+    if name in BUILT_IN_DISTRIBUTIONS:
+        raise ValueError(f"Cannot uninstall built-in package {name}.")
+    importlib.invalidate_caches()
     try:
         installed = metadata.distribution(name)
     except metadata.PackageNotFoundError:
         raise ValueError(f"{name} is not installed.") from None
     entries = _distribution_entries(installed)
-    if _local_plugin_id(name, entries) is None and not _is_greeting_wheel(name, entries):
-        raise ValueError(f"{name} does not provide a local plugin.")
+    if not plugin_entry_points(name, entries):
+        raise ValueError(f"{name} does not provide an IoTSploit plugin.")
+    roots = _top_level_modules(installed)
     subprocess.run([sys.executable, "-m", "pip", "uninstall", "--yes", name], check=True)
+    _purge_modules(roots)
+    importlib.invalidate_caches()
+    return name

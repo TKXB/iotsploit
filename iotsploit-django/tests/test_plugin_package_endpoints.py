@@ -1,10 +1,14 @@
-"""Package mutation requires administrator access and a published example."""
+"""Package management API contracts for user-authored plugin wheels."""
 
 import os
+from io import BytesIO
+from types import SimpleNamespace
+from zipfile import ZipFile
 
 import django
 import pytest
 from django.apps import apps
+from django.core.files.uploadedfile import SimpleUploadedFile
 
 if not apps.ready:
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "iotsploit_django.settings.dev")
@@ -17,66 +21,265 @@ from iotsploit_django.view_handlers import plugin_package_views as packages  # n
 pytestmark = pytest.mark.contract
 
 _ROOT = "/api/plugin_packages/"
-_SAMPLE = _ROOT + "sample-summary/"
 _AUTH = {"HTTP_AUTHORIZATION": "Bearer test-admin"}
+
+
+def _build_wheel_bytes(
+    *,
+    name="acme-offline-audit",
+    version="0.1.0",
+    summary="Offline audit utility",
+    author="Ada Lovelace",
+    python=">=3.10",
+    requirements=("iotsploit-core (>=0.0.11,<0.1)",),
+    entry_points="[iotsploit.demo]\noffline-audit = acme_offline_audit:run\n",
+):
+    stem = f"{name.replace('-', '_')}-{version}"
+    filename = f"{stem}-py3-none-any.whl"
+    info = f"{stem}.dist-info"
+    headers = [
+        "Metadata-Version: 2.1",
+        f"Name: {name}",
+        f"Version: {version}",
+        f"Summary: {summary}",
+        f"Author: {author}",
+        f"Requires-Python: {python}",
+        *(f"Requires-Dist: {req}" for req in requirements),
+    ]
+    buf = BytesIO()
+    with ZipFile(buf, "w") as wheel:
+        wheel.writestr(f"{info}/METADATA", "\n".join(headers) + "\n")
+        wheel.writestr(f"{info}/entry_points.txt", entry_points)
+        wheel.writestr("acme_offline_audit/__init__.py", "raise RuntimeError('must not import')")
+    return filename, buf.getvalue()
 
 
 @pytest.fixture
 def client(monkeypatch, tmp_path):
     monkeypatch.setenv("IOTSPLOIT_PLUGIN_PACKAGES_TOKEN", "test-admin")
-    monkeypatch.setenv("IOTSPLOIT_PLUGIN_PACKAGES_DIR", str(tmp_path))
     monkeypatch.setattr(packages, "_lease", packages.FileResourceLease(tmp_path / "locks"))
     return Client(enforce_csrf_checks=True)
 
 
-@pytest.mark.parametrize("method, route", [("get", _ROOT), ("post", _SAMPLE + "install/")])
+@pytest.mark.parametrize(
+    "method, route",
+    [
+        ("get", _ROOT),
+        ("post", _ROOT + "review/"),
+        ("post", _ROOT + "install/"),
+        ("post", _ROOT + "acme-offline-audit/uninstall/"),
+    ],
+)
 def test_requires_https_and_bearer(client, method, route):
     request = getattr(client, method)
     assert request(route, secure=True).status_code == 403
     assert request(route, **_AUTH).status_code == 403
 
 
-def test_list_and_unknown_package(client):
+def test_list_returns_installed_user_wheels_from_metadata(client, monkeypatch):
+    sample = [
+        {
+            "distribution": "acme-offline-audit",
+            "name": "offline-audit",
+            "version": "0.1.0",
+            "summary": "Offline audit utility",
+            "author": "Ada Lovelace",
+            "license": "",
+            "requires_python": ">=3.10",
+            "requires_dist": ["iotsploit-core (>=0.0.11,<0.1)"],
+            "plugins": ["offline-audit"],
+            "entry_points": [
+                {
+                    "group": "iotsploit.demo",
+                    "name": "offline-audit",
+                    "target": "acme_offline_audit:run",
+                }
+            ],
+            "state": "installed",
+        }
+    ]
+    monkeypatch.setattr(
+        packages.plugin_wheel,
+        "installed_plugin_packages",
+        lambda **kwargs: sample,
+    )
+
     response = client.get(_ROOT, secure=True, **_AUTH)
     assert response.status_code == 200
-    assert {entry["id"] for entry in response.json()["packages"]} == {
-        "sample-summary", "interactive-wheel-demo",
+    assert response.json()["packages"] == sample
+
+    detail = client.get(_ROOT + "acme-offline-audit/", secure=True, **_AUTH)
+    assert detail.status_code == 200
+    assert detail.json()["summary"] == "Offline audit utility"
+
+    missing = client.get(_ROOT + "not-installed/", secure=True, **_AUTH)
+    assert missing.status_code == 404
+
+
+def test_review_reports_metadata_and_compatibility_without_importing(client, monkeypatch):
+    monkeypatch.setattr(packages, "_existing_plugin_names", lambda: set())
+    filename, raw = _build_wheel_bytes()
+    upload = SimpleUploadedFile(filename, raw, content_type="application/octet-stream")
+
+    response = client.post(_ROOT + "review/", {"wheel": upload}, secure=True, **_AUTH)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["distribution"] == "acme-offline-audit"
+    assert body["name"] == "offline-audit"
+    assert body["version"] == "0.1.0"
+    assert body["summary"] == "Offline audit utility"
+    assert body["compatible"] is True
+    assert body["reason"] is None
+
+    bad_filename, bad_raw = _build_wheel_bytes(python=">=90")
+    bad_upload = SimpleUploadedFile(bad_filename, bad_raw, content_type="application/octet-stream")
+    bad_resp = client.post(_ROOT + "review/", {"wheel": bad_upload}, secure=True, **_AUTH)
+    assert bad_resp.status_code == 200
+    assert bad_resp.json()["compatible"] is False
+    assert "Python >=90" in bad_resp.json()["reason"]
+
+
+def test_install_and_uninstall_reload_plugin_manager(client, monkeypatch):
+    reloaded = []
+    installed_state = []
+
+    def fake_install(path, existing=()):
+        wheel = packages.plugin_wheel.inspect_wheel(path)
+        packages.plugin_wheel.validate_local_wheel(wheel, existing)
+        installed_state.append(
+            packages.plugin_wheel.describe_wheel_metadata(wheel) | {"state": "installed"}
+        )
+        return wheel
+
+    def fake_uninstall(dist):
+        installed_state.clear()
+        return dist
+
+    monkeypatch.setattr(packages, "_existing_plugin_names", lambda: set())
+    monkeypatch.setattr(packages, "_reload_plugins", lambda: reloaded.append(True))
+    monkeypatch.setattr(packages.plugin_wheel, "install_local_wheel", fake_install)
+    monkeypatch.setattr(packages.plugin_wheel, "uninstall_local_wheel", fake_uninstall)
+    monkeypatch.setattr(
+        packages.plugin_wheel,
+        "installed_plugin_packages",
+        lambda **kwargs: list(installed_state),
+    )
+
+    filename, raw = _build_wheel_bytes()
+    upload = SimpleUploadedFile(filename, raw, content_type="application/octet-stream")
+    install_resp = client.post(_ROOT + "install/", {"wheel": upload}, secure=True, **_AUTH)
+    assert install_resp.status_code == 200
+    assert install_resp.json()["distribution"] == "acme-offline-audit"
+    assert install_resp.json()["state"] == "installed"
+    assert len(reloaded) == 1
+
+    uninstall_resp = client.post(
+        _ROOT + "acme-offline-audit/uninstall/", secure=True, **_AUTH
+    )
+    assert uninstall_resp.status_code == 200
+    assert uninstall_resp.json() == {
+        "distribution": "acme-offline-audit",
+        "state": "uninstalled",
     }
-    for entry in response.json()["packages"]:
-        assert entry["sha256"] == packages._EXAMPLES[entry["id"]].digest
-    response = client.post(_ROOT + "unlisted/install/", secure=True, **_AUTH)
-    assert response.status_code == 404
+    assert len(reloaded) == 2
 
 
-def test_tampered_wheel_cannot_install(client, monkeypatch, tmp_path):
-    monkeypatch.setattr(packages, "_state", lambda example: "available")
-    example = packages._EXAMPLES["sample-summary"]
-    (tmp_path / example.filename).write_bytes(b"unexpected content")
+def test_uninstall_refuses_builtin_distribution(client, monkeypatch):
+    def never_reload():
+        pytest.fail("reload should not run when uninstall is refused")
 
-    def never_install(path):
-        pytest.fail("an unverified wheel reached the installer")
-
-    monkeypatch.setattr(packages.plugin_wheel, "install_local_wheel", never_install)
-    response = client.post(_SAMPLE + "install/", secure=True, **_AUTH)
+    monkeypatch.setattr(packages, "_reload_plugins", never_reload)
+    response = client.post(_ROOT + "iotsploit-exploits/uninstall/", secure=True, **_AUTH)
     assert response.status_code == 409
-    assert "published example" in response.json()["message"]
-
-
-def test_uninstall_refuses_different_build(client, monkeypatch):
-    monkeypatch.setattr(packages, "_state", lambda example: "conflict")
-
-    def never_uninstall(distribution):
-        pytest.fail("a different installed build reached the uninstaller")
-
-    monkeypatch.setattr(packages.plugin_wheel, "uninstall_local_wheel", never_uninstall)
-    assert client.post(_SAMPLE + "uninstall/", secure=True, **_AUTH).status_code == 409
+    assert "built-in" in response.json()["message"]
 
 
 def test_loopback_http_requires_the_configured_host_peer_and_token(client, monkeypatch):
     monkeypatch.setenv("IOTSPLOIT_PLUGIN_PACKAGES_HTTP_HOST", "127.0.0.1:8888")
     monkeypatch.setenv("IOTSPLOIT_PLUGIN_PACKAGES_HTTP_TOKEN", "local-token")
+    monkeypatch.setattr(
+        packages.plugin_wheel, "installed_plugin_packages", lambda **kwargs: []
+    )
     local = {"HTTP_HOST": "127.0.0.1:8888", "HTTP_AUTHORIZATION": "Bearer local-token"}
     assert client.get(_ROOT, **local).status_code == 200
     assert client.get(_ROOT, **(local | {"REMOTE_ADDR": "192.0.2.2"})).status_code == 403
     assert client.get(_ROOT, **(local | {"HTTP_HOST": "testserver"})).status_code == 403
     assert client.get(_ROOT, **(local | _AUTH)).status_code == 403
+
+
+def test_exploit_manager_discovers_and_runs_demo_entry_point(monkeypatch):
+    from iotsploit_core.core.exploit_manager import ExploitPluginManager
+    from iotsploit_core.core.exploit_spec import ExploitResult
+    from iotsploit_core.domain.plugin import PluginMeta
+
+    class _Repo:
+        def __init__(self):
+            self.items = {}
+
+        def upsert(self, meta: PluginMeta):
+            self.items[meta.name] = meta
+
+        def list_enabled(self):
+            return [m for m in self.items.values() if m.enabled]
+
+        def disable_missing(self, discovered):
+            disabled = 0
+            for name, meta in list(self.items.items()):
+                if name not in discovered and meta.enabled:
+                    self.items[name] = PluginMeta(
+                        name=meta.name, module_path=meta.module_path, enabled=False
+                    )
+                    disabled += 1
+            return disabled
+
+    class _GroupRepo:
+        def list_enabled_groups(self):
+            return []
+
+    called_with = []
+
+    class _FakeEntryPoint:
+        name = "offline-audit"
+        group = "iotsploit.demo"
+        value = "acme_offline_audit:run"
+        dist = SimpleNamespace(
+            version="0.1.0",
+            metadata={
+                "Name": "acme-offline-audit",
+                "Summary": "Offline audit utility",
+                "Author": "Ada Lovelace",
+            },
+        )
+
+        def load(self):
+            def _run(ask):
+                called_with.append(ask)
+                return ExploitResult(True, "Audited 4 records.", {"checked": 4})
+
+            return _run
+
+    ep = _FakeEntryPoint()
+    monkeypatch.setattr(
+        ExploitPluginManager,
+        "_iter_entry_points",
+        staticmethod(lambda group: [ep] if group == "iotsploit.demo" else []),
+    )
+
+    mgr = ExploitPluginManager(
+        plugin_repo=_Repo(),
+        group_repo=_GroupRepo(),
+        task_runner=None,
+        plugins_dir=None,
+    )
+    info = mgr.list_plugin_info()
+    assert "offline-audit" in info
+    assert info["offline-audit"]["Version"] == "0.1.0"
+    assert info["offline-audit"]["Description"] == "Offline audit utility"
+    assert info["offline-audit"]["Package"] == "acme-offline-audit"
+    assert info["offline-audit"]["Interactive"] is True
+    assert called_with == []  # discovery never imports or executes the wheel
+
+    fake_interaction = object()
+    result = mgr.execute_plugin("offline-audit", interaction=fake_interaction)
+    assert called_with == [fake_interaction]
+    assert result == {"success": True, "message": "Audited 4 records.", "data": {"checked": 4}}

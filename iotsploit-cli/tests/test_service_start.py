@@ -203,7 +203,6 @@ def test_loopback_start_passes_private_package_credential_to_django_only(monkeyp
     processes, _posts = launched
     monkeypatch.setattr(django_commands, "settings", SimpleNamespace(IOTSPLOIT_RUNTIME="local"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
-    monkeypatch.setenv("IOTSPLOIT_PLUGIN_PACKAGES_DIR", str(tmp_path))
 
     ServiceHarness()._start_services(
         host="127.0.0.1", api_port=8888, ws_port=9999, mcp_host="127.0.0.1", mcp_port=9900,

@@ -28,14 +28,6 @@ add_service_start_arguments(runserver_parser)
 
 
 def _configure_local_package_access(env, api_url, ws_url):
-    directory = Path(
-        env.get("IOTSPLOIT_PLUGIN_PACKAGES_DIR")
-        or Path(env.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
-        / "iotsploit" / "plugin-packages"
-    )
-    if not directory.is_dir():
-        return
-
     cache = Path(env.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "iotsploit"
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     token = token_hex(32)
@@ -47,7 +39,6 @@ def _configure_local_package_access(env, api_url, ws_url):
     finally:
         path.unlink(missing_ok=True)
 
-    env["IOTSPLOIT_PLUGIN_PACKAGES_DIR"] = str(directory.resolve())
     env["IOTSPLOIT_PLUGIN_PACKAGES_HTTP_HOST"] = api_url.removeprefix("http://")
     env["IOTSPLOIT_PLUGIN_PACKAGES_HTTP_TOKEN"] = token
 

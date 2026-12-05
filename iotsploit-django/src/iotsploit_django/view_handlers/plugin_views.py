@@ -301,11 +301,7 @@ def execute_plugin(request):
                         "message": f"Error creating vehicle target: {str(e)}"
                     }, status=400)
             else:
-                logger.error("No vehicle targets available to select.")
-                return JsonResponse({
-                    "status": "error",
-                    "message": "No vehicle targets available to select."
-                }, status=400)
+                logger.debug("No vehicle targets available; proceeding without a target.")
         elif not explicit_target_id and isinstance(current_target, dict):
             try:
                 # Convert dict to Vehicle object if needed
@@ -393,6 +389,8 @@ def list_plugin_info(request):
                     mp = db_entry.module_path
                     if mp.startswith("file://") and "::" in mp:
                         plugin_path = mp[len("file://"):].split("::", 1)[0]
+                    elif mp.startswith("ep://"):
+                        plugin_path = None
                     else:
                         import importlib.util
                         module_dotted = mp.rsplit(".", 1)[0]

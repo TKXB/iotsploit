@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import logging
 
@@ -62,6 +63,7 @@ def run_execution(
         service.mark_running(execution_id, celery_task_id=celery_task_id)
         from iotsploit_django.composition_root.core_container import build_exploit_plugin_manager
 
+        importlib.invalidate_caches()
         configure_execution_runtime()
         manager = build_exploit_plugin_manager()
         if target and isinstance(target, dict):

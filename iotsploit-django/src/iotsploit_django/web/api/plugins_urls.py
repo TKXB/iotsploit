@@ -6,14 +6,13 @@ from iotsploit_django.web import views
 
 urlpatterns = [
     path("plugin_packages/", plugin_package_views.list_packages, name="list_plugin_packages"),
-    path("plugin_packages/<slug:package_id>/", plugin_package_views.review_package, name="review_plugin_package"),
-    path(
-        "plugin_packages/<slug:package_id>/install/",
-        plugin_package_views.change_package, {"install": True}, name="install_plugin_package",
-    ),
+    path("plugin_packages/review/", plugin_package_views.review_wheel, name="review_plugin_wheel"),
+    path("plugin_packages/install/", plugin_package_views.install_wheel, name="install_plugin_wheel"),
+    path("plugin_packages/<slug:package_id>/", plugin_package_views.package_detail, name="detail_plugin_package"),
     path(
         "plugin_packages/<slug:package_id>/uninstall/",
-        plugin_package_views.change_package, {"install": False}, name="uninstall_plugin_package",
+        plugin_package_views.uninstall_package,
+        name="uninstall_plugin_package",
     ),
     # Plugin and device management
     path("list_plugins/", views.list_plugins, name="list_plugins"),
