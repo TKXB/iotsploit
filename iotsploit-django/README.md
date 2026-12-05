@@ -49,7 +49,8 @@ service account.
 Set `IOTSPLOIT_PLUGIN_PACKAGES_TOKEN` to a high-entropy administrator token on
 the Django host. The service's Python environment must be writable by the
 service account. The API inspects wheel metadata without importing code,
-validates entry points (`iotsploit.exploit_plugins` or `iotsploit.demo`), and
+validates `iotsploit.*` plugin entry points (for example
+`iotsploit.exploit_plugins`, `iotsploit.custom`, or `iotsploit.demo`), and
 checks Python, IoTSploit Core, and dependency versions before installing with
 `pip install --no-deps`. Installation and removal affect the Django service's
 Python environment and reload the plugin catalog.

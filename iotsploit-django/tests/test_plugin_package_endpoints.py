@@ -283,3 +283,88 @@ def test_exploit_manager_discovers_and_runs_demo_entry_point(monkeypatch):
     result = mgr.execute_plugin("offline-audit", interaction=fake_interaction)
     assert called_with == [fake_interaction]
     assert result == {"success": True, "message": "Audited 4 records.", "data": {"checked": 4}}
+
+
+def test_exploit_manager_discovers_custom_group_for_callable_and_base_plugin(monkeypatch):
+    from iotsploit_core.core.base_plugin import BasePlugin
+    from iotsploit_core.core.exploit_manager import ExploitPluginManager
+    from iotsploit_core.core.exploit_spec import ExploitResult
+    from iotsploit_core.domain.plugin import PluginMeta
+
+    class _Repo:
+        def __init__(self):
+            self.items = {}
+
+        def upsert(self, meta: PluginMeta):
+            self.items[meta.name] = meta
+
+        def list_enabled(self):
+            return [m for m in self.items.values() if m.enabled]
+
+        def disable_missing(self, discovered):
+            return 0
+
+    class _GroupRepo:
+        def list_enabled_groups(self):
+            return []
+
+    class _CustomClassPlugin(BasePlugin):
+        def __init__(self):
+            super().__init__({"Name": "custom-class-tool"})
+
+        def execute(self, target=None, parameters=None):
+            return ExploitResult(True, "Class plugin ran.", {"kind": "class"})
+
+    class _CustomEntryPoint:
+        def __init__(self, name, loader):
+            self.name = name
+            self.group = "iotsploit.custom"
+            self.value = f"custom_pkg:{name}"
+            self.dist = SimpleNamespace(
+                version="0.2.0",
+                metadata={"Name": "custom-pkg", "Summary": f"Summary for {name}"},
+            )
+            self._loader = loader
+
+        def load(self):
+            return self._loader()
+
+    eps = [
+        _CustomEntryPoint(
+            "custom-fn-tool",
+            lambda: lambda ask: ExploitResult(True, "Fn plugin ran.", {"kind": "fn"}),
+        ),
+        _CustomEntryPoint("custom-class-tool", lambda: _CustomClassPlugin),
+    ]
+    monkeypatch.setattr(
+        ExploitPluginManager,
+        "_custom_plugin_groups",
+        staticmethod(lambda: ["iotsploit.custom"]),
+    )
+    monkeypatch.setattr(
+        ExploitPluginManager,
+        "_iter_entry_points",
+        staticmethod(lambda group: eps if group == "iotsploit.custom" else []),
+    )
+
+    mgr = ExploitPluginManager(
+        plugin_repo=_Repo(),
+        group_repo=_GroupRepo(),
+        task_runner=None,
+        plugins_dir=None,
+    )
+    info = mgr.list_plugin_info()
+    assert "custom-fn-tool" in info
+    assert "custom-class-tool" in info
+
+    fake_interaction = object()
+    assert mgr.execute_plugin("custom-fn-tool", interaction=fake_interaction) == {
+        "success": True,
+        "message": "Fn plugin ran.",
+        "data": {"kind": "fn"},
+    }
+    assert mgr.execute_plugin("custom-class-tool", interaction=fake_interaction) == {
+        "success": True,
+        "message": "Class plugin ran.",
+        "data": {"kind": "class"},
+    }

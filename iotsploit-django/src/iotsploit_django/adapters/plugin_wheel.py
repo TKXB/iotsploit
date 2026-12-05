@@ -24,8 +24,9 @@ from packaging.version import Version
 
 LOCAL_PLUGIN_GROUP = "iotsploit.demo"
 EXPLOIT_PLUGIN_GROUP = "iotsploit.exploit_plugins"
-PLUGIN_GROUPS = (EXPLOIT_PLUGIN_GROUP, LOCAL_PLUGIN_GROUP)
+EXCLUDED_PLUGIN_GROUPS = frozenset({"iotsploit.device_drivers"})
 ALLOWED_EXTRA_GROUPS = frozenset({"console_scripts"})
+PLUGIN_GROUP_NAME = re.compile(r"iotsploit\.[a-zA-Z0-9][a-zA-Z0-9_.-]*")
 BUILT_IN_DISTRIBUTIONS = frozenset(
     {
         "iotsploit-core",
@@ -121,6 +122,11 @@ def _distribution_entries(
     return groups
 
 
+def is_plugin_group(group: str) -> bool:
+    """Return True for any IoTSploit plugin entry-point group except device drivers."""
+    return group not in EXCLUDED_PLUGIN_GROUPS and bool(PLUGIN_GROUP_NAME.fullmatch(group))
+
+
 def plugin_entry_points(
     name: str, entries: dict[str, dict[str, str]]
 ) -> list[tuple[str, str, str]]:
@@ -131,12 +137,13 @@ def plugin_entry_points(
         return []
     if canonical in BUILT_IN_DISTRIBUTIONS:
         return []
-    allowed_groups = set(PLUGIN_GROUPS) | ALLOWED_EXTRA_GROUPS
-    if not set(entries.keys()).issubset(allowed_groups):
-        return []
     found: list[tuple[str, str, str]] = []
-    for group in PLUGIN_GROUPS:
-        for entry_name, target in entries.get(group, {}).items():
+    for group, group_entries in entries.items():
+        if group in ALLOWED_EXTRA_GROUPS:
+            continue
+        if not is_plugin_group(group):
+            return []
+        for entry_name, target in group_entries.items():
             if not (PLUGIN_ID.fullmatch(entry_name) and PLUGIN_TARGET.fullmatch(target)):
                 return []
             found.append((group, entry_name, target))
@@ -153,7 +160,8 @@ def validate_local_wheel(
     plugin_eps = plugin_entry_points(wheel.name, wheel.entry_points)
     if not plugin_eps:
         raise ValueError(
-            f"Expected at least one {EXPLOIT_PLUGIN_GROUP} or {LOCAL_PLUGIN_GROUP} entry point."
+            "Expected at least one iotsploit.* plugin entry point "
+            "(for example iotsploit.exploit_plugins or iotsploit.custom)."
         )
 
     environment = default_environment()
@@ -198,7 +206,7 @@ def validate_local_wheel(
         if metadata.entry_points(group=group, name=entry_name):
             raise ValueError(f"Entry point {entry_name} is already installed.")
     for group, entries in wheel.entry_points.items():
-        if group in PLUGIN_GROUPS:
+        if is_plugin_group(group):
             continue
         for entry_name in entries:
             if metadata.entry_points(group=group, name=entry_name):
@@ -303,9 +311,17 @@ def installed_plugin_packages(
 
 
 def installed_local_plugins() -> dict[str, metadata.EntryPoint]:
-    """List unambiguous local `iotsploit.demo` entry points without importing their code."""
+    """List unambiguous custom `iotsploit.*` entry points without importing their code."""
     importlib.invalidate_caches()
-    candidates = metadata.entry_points(group=LOCAL_PLUGIN_GROUP)
+    all_eps = metadata.entry_points()
+    groups = getattr(all_eps, "groups", None)
+    if groups is None:
+        groups = all_eps.keys() if isinstance(all_eps, dict) else {ep.group for ep in all_eps}
+    candidates = []
+    for group in sorted(groups):
+        if group == EXPLOIT_PLUGIN_GROUP or not is_plugin_group(group):
+            continue
+        candidates.extend(metadata.entry_points(group=group))
     counts = Counter(entry.name for entry in candidates)
     plugins: dict[str, metadata.EntryPoint] = {}
     for entry in candidates:
@@ -314,7 +330,7 @@ def installed_local_plugins() -> dict[str, metadata.EntryPoint]:
         raw_name = (entry.dist.metadata.get("Name") or "").strip()
         entries = _distribution_entries(entry.dist)
         valid_eps = plugin_entry_points(raw_name, entries)
-        if any(group == LOCAL_PLUGIN_GROUP and name == entry.name for group, name, _ in valid_eps):
+        if any(group == entry.group and name == entry.name for group, name, _ in valid_eps):
             plugins[entry.name] = entry
     return plugins
 

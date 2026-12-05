@@ -16,6 +16,7 @@ from iotsploit_django.adapters import plugin_wheel
 pytestmark = pytest.mark.unit
 
 DEMO_ENTRY = "[iotsploit.demo]\nchecksum-tool = custom_checksum:run\n"
+CUSTOM_ENTRY = "[iotsploit.custom]\nmy-custom-tool = custom_tool:run\n"
 EXPLOIT_ENTRY = "[iotsploit.exploit_plugins]\ncustom_probe = custom_probe_pkg:ProbePlugin\n"
 CORE = "iotsploit-core (>=0.0.11,<0.1)"
 
@@ -83,8 +84,9 @@ def pip_calls(monkeypatch):
 
 
 @pytest.mark.parametrize(("options", "reason"), [
-    ({"script": ""}, "Expected at least one iotsploit.exploit_plugins or iotsploit.demo"),
+    ({"script": ""}, "Expected at least one iotsploit\\.\\*"),
     ({"script": "[console_scripts]\nonly-cli = example:main\n"}, "Expected at least one"),
+    ({"script": "[iotsploit.device_drivers]\nmy_drv = my_pkg:Drv\n"}, "Expected at least one"),
     ({"script": DEMO_ENTRY + "[unexpected_group]\nother = example:main\n"}, "Expected at least one"),
     ({"name": "iotsploit-exploits", "script": EXPLOIT_ENTRY}, "Cannot install over built-in package"),
     ({"python": ">=90"}, "Wheel requires Python >=90"),
@@ -111,6 +113,7 @@ def test_install_refuses_existing_entry_point(make_wheel, pip_calls, monkeypatch
 @pytest.mark.parametrize(("name", "script"), [
     ("custom-checksum", DEMO_ENTRY),
     ("custom-checksum", "[console_scripts]\ncustom-cli = custom_checksum:main\n" + DEMO_ENTRY),
+    ("custom-tool-pkg", CUSTOM_ENTRY),
     ("custom-probe", EXPLOIT_ENTRY),
 ])
 def test_install_uses_current_python_without_dependencies(make_wheel, pip_calls, name, script):
