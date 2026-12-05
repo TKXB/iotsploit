@@ -55,11 +55,19 @@ def _error(message, status):
 
 
 def _access_error(request):
-    token = os.environ.get("IOTSPLOIT_PLUGIN_PACKAGES_TOKEN")
+    if request.is_secure():
+        token = os.environ.get("IOTSPLOIT_PLUGIN_PACKAGES_TOKEN")
+    else:
+        expected_host = os.environ.get("IOTSPLOIT_PLUGIN_PACKAGES_HTTP_HOST")
+        if (
+            not expected_host
+            or request.META.get("REMOTE_ADDR") != "127.0.0.1"
+            or request.META.get("HTTP_HOST") != expected_host
+        ):
+            return _error("HTTP package management requires the local CLI backend.", 403)
+        token = os.environ.get("IOTSPLOIT_PLUGIN_PACKAGES_HTTP_TOKEN")
     if not token:
         return _error("Package management is disabled on this backend.", 503)
-    if not request.is_secure():
-        return _error("Package management requires HTTPS.", 403)
     supplied = request.headers.get("Authorization", "").encode("utf-8")
     if not compare_digest(supplied, f"Bearer {token}".encode("utf-8")):
         return _error("Package management requires administrator access on this backend.", 403)

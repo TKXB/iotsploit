@@ -41,6 +41,18 @@ by the Django service:
 - `iotsploit_demo_plugin-0.2.0-py3-none-any.whl`
 - `iotsploit_sample_summary-0.1.0-py3-none-any.whl`
 
+### Same Linux machine
+
+Put the wheels in `${XDG_DATA_HOME:-$HOME/.local/share}/iotsploit/plugin-packages`
+or set `IOTSPLOIT_PLUGIN_PACKAGES_DIR` to their directory. Run `service start`
+in the IoTSploit CLI using its default loopback bind address. Then run
+`./scripts/startup.sh -f dev -p linux -a run` from the Flutter checkout.
+The launcher uses curl to check the private startup credential and selects
+the local HTTP and WebSocket addresses for that GUI session. The Django
+service's Python environment must be writable by its service account.
+
+### Separate hosts
+
 Set `IOTSPLOIT_PLUGIN_PACKAGES_DIR` to that directory and
 `IOTSPLOIT_PLUGIN_PACKAGES_TOKEN` to a high-entropy administrator token on the
 Django host. The service's Python environment must be writable by the service

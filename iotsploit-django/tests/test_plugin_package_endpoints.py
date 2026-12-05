@@ -68,3 +68,13 @@ def test_uninstall_refuses_different_build(client, monkeypatch):
 
     monkeypatch.setattr(packages.plugin_wheel, "uninstall_local_wheel", never_uninstall)
     assert client.post(_SAMPLE + "uninstall/", secure=True, **_AUTH).status_code == 409
+
+
+def test_loopback_http_requires_the_configured_host_peer_and_token(client, monkeypatch):
+    monkeypatch.setenv("IOTSPLOIT_PLUGIN_PACKAGES_HTTP_HOST", "127.0.0.1:8888")
+    monkeypatch.setenv("IOTSPLOIT_PLUGIN_PACKAGES_HTTP_TOKEN", "local-token")
+    local = {"HTTP_HOST": "127.0.0.1:8888", "HTTP_AUTHORIZATION": "Bearer local-token"}
+    assert client.get(_ROOT, **local).status_code == 200
+    assert client.get(_ROOT, **(local | {"REMOTE_ADDR": "192.0.2.2"})).status_code == 403
+    assert client.get(_ROOT, **(local | {"HTTP_HOST": "testserver"})).status_code == 403
+    assert client.get(_ROOT, **(local | _AUTH)).status_code == 403
