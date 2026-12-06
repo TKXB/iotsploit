@@ -207,6 +207,48 @@ def test_loopback_http_requires_the_configured_host_peer_and_token(client, monke
     assert client.get(_ROOT, **(local | _AUTH)).status_code == 403
 
 
+@pytest.mark.django
+def test_plugin_inventory_drops_previously_registered_monitor_entries(db, monkeypatch, tmp_path):
+    from importlib import metadata
+
+    from iotsploit_core.core.exploit_manager import ExploitPluginManager
+    from iotsploit_core.core.monitoring.kind import MonitorContext, load_monitor_kinds
+    from iotsploit_django.adapters.django.plugins.models import Plugin
+    from iotsploit_django.adapters.django.plugins.repos import DjangoPluginMetaRepository, DjangoPluginGroupRepository
+    from iotsploit_django.view_handlers import plugin_views
+
+    monitor_targets = {
+        "mcu_core": "iotsploit_django.iot_fuzzer.monitor_kinds:McuCore",
+        "usb_status": "iotsploit_django.iot_fuzzer.monitor_kinds:UsbStatus",
+    }
+    monitor_entries = [
+        metadata.EntryPoint(name, target, "iotsploit.monitors")
+        for name, target in monitor_targets.items()
+    ]
+    entries = metadata.EntryPoints([
+        *monitor_entries,
+        metadata.EntryPoint("offline-audit", "acme_offline_audit:run", "iotsploit.custom"),
+    ])
+    monkeypatch.setattr(metadata, "entry_points", lambda **filters: entries.select(**filters))
+    for entry in monitor_entries:
+        Plugin.objects.create(name=entry.name, module_path=f"ep://{entry.group}::{entry.name}", enabled=True)
+
+    manager = ExploitPluginManager(
+        plugin_repo=DjangoPluginMetaRepository(),
+        group_repo=DjangoPluginGroupRepository(),
+        task_runner=None,
+        plugins_dir=tmp_path,
+    )
+    monkeypatch.setattr(plugin_views, "get_exploit_plugin_manager", lambda: manager)
+    response = Client().get("/api/list_plugin_info/")
+    monitor_kinds = load_monitor_kinds(MonitorContext(driver_classes=dict))
+
+    assert response.status_code == 200
+    assert {row["name"] for row in response.json()["plugins"]} == {"offline-audit"}
+    assert set(Plugin.objects.filter(enabled=False).values_list("name", flat=True)) >= monitor_targets.keys()
+    assert {kind.KIND for kind in monitor_kinds} == monitor_targets.keys()
+
+
 def test_exploit_manager_discovers_and_runs_demo_entry_point(monkeypatch):
     from iotsploit_core.core.exploit_manager import ExploitPluginManager
     from iotsploit_core.core.exploit_spec import ExploitResult
