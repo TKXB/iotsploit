@@ -20,12 +20,27 @@ class Process:
         self.command = command
         self.kwargs = kwargs
         self.terminated = False
+        self.killed = False
 
     def poll(self):
-        return None
+        return 0 if self.terminated else None
 
     def terminate(self):
         self.terminated = True
+
+    def kill(self):
+        self.killed = True
+        self.terminated = True
+
+
+class StubbornProcess(Process):
+    """A process whose poll() still reports running after SIGTERM and SIGKILL."""
+
+    def terminate(self):
+        pass
+
+    def kill(self):
+        self.killed = True
 
 
 class ServiceHarness(DjangoCommands):
@@ -70,7 +85,7 @@ def launched(monkeypatch):
         processes.append(process)
         return process
 
-    def post(url):
+    def post(url, **_kwargs):
         posts.append(url)
         return SimpleNamespace(status_code=200, text="")
 
@@ -97,7 +112,7 @@ def test_local_runtime_launches_one_mcp_listener(monkeypatch, launched, mcp_port
         mcp_port=mcp_port,
     )
 
-    assert result is None
+    assert result is True
     assert [process.command for process in processes] == [
         [
             django_commands.sys.executable,
@@ -137,10 +152,10 @@ def test_distributed_runtime_applies_custom_api_and_websocket_endpoints(monkeypa
         api_port=8080,
         ws_port=8081,
         mcp_host="127.0.0.1",
-        mcp_port=9901,
+        mcp_port=19900,
     )
 
-    assert result is None
+    assert result is True
     assert processes[0].command[-1] == "192.0.2.20:8080"
     assert processes[1].command == [
         django_commands.sys.executable,
@@ -174,14 +189,14 @@ def test_duplicate_ports_fail_before_processes_start(launched):
 def test_legacy_runserver_accepts_the_shared_endpoint_options():
     shell = LegacyShell()
 
-    shell.onecmd_plus_hooks("runserver --host 192.0.2.20 --api-port 8080 --ws-port 8081 --mcp-port 9901")
+    shell.onecmd_plus_hooks("runserver --host 192.0.2.20 --api-port 8080 --ws-port 8081 --mcp-port 19900")
 
     assert shell.options == {
         "host": "192.0.2.20",
         "api_port": 8080,
         "ws_port": 8081,
         "mcp_host": "127.0.0.1",
-        "mcp_port": 9901,
+        "mcp_port": 19900,
     }
 
 
@@ -212,3 +227,128 @@ def test_loopback_start_passes_private_package_credential_to_django_only(monkeyp
     assert descriptor.stat().st_mode & 0o777 == 0o600
     assert processes[0].kwargs["env"]["IOTSPLOIT_PLUGIN_PACKAGES_HTTP_TOKEN"] == token
     assert "IOTSPLOIT_PLUGIN_PACKAGES_HTTP_TOKEN" not in processes[1].kwargs["env"]
+
+
+@pytest.mark.skipif(django_commands.os.name != "posix", reason="POSIX process groups")
+@pytest.mark.parametrize("group_member_alive", [False, True])
+def test_mcp_group_shutdown_reaps_exited_leader(monkeypatch, group_member_alive):
+    leader = SimpleNamespace(pid=123, returncode=None)
+
+    def poll():
+        leader.returncode = -django_commands.signal.SIGTERM
+        return leader.returncode
+
+    def killpg(pid, sig):
+        assert (pid, sig) == (leader.pid, 0)
+        if leader.returncode is not None and not group_member_alive:
+            raise ProcessLookupError
+
+    leader.poll = poll
+    monkeypatch.setattr(django_commands.os, "killpg", killpg)
+
+    stopped = django_commands._wait_for_exit(leader, group=True, timeout=0)
+
+    assert stopped is (not group_member_alive)
+    assert leader.returncode == -django_commands.signal.SIGTERM
+
+
+def test_restart_stops_then_starts_and_remembers_endpoints(monkeypatch, launched):
+    processes, _posts = launched
+    monkeypatch.setattr(django_commands, "settings", SimpleNamespace(IOTSPLOIT_RUNTIME="local"))
+    shell = ServiceHarness()
+    previous = Process([])
+    shell.daphne_server_process = previous
+    endpoints = {
+        "host": "0.0.0.0",
+        "api_port": 8080,
+        "ws_port": 8081,
+        "mcp_host": "127.0.0.1",
+        "mcp_port": 19900,
+    }
+
+    result = shell._restart_services(**endpoints)
+
+    assert result is True
+    assert previous.terminated is True
+    assert shell.daphne_server_process is not previous
+    assert len(processes) == 2
+    assert shell._service_start_options == endpoints
+
+
+def test_restart_aborts_when_shutdown_is_not_confirmed(monkeypatch, launched):
+    processes, _posts = launched
+    monkeypatch.setattr(django_commands, "settings", SimpleNamespace(IOTSPLOIT_RUNTIME="local"))
+    monkeypatch.setattr(django_commands, "SHUTDOWN_TIMEOUT", 0.05)
+    monkeypatch.setattr(django_commands, "KILL_TIMEOUT", 0.05)
+    shell = ServiceHarness()
+    stubborn = StubbornProcess([])
+    shell.django_server_process = stubborn
+
+    result = shell._restart_services(
+        host="127.0.0.1", api_port=8888, ws_port=9999, mcp_host="127.0.0.1", mcp_port=19000,
+    )
+
+    assert result is False
+    assert shell.django_server_process is stubborn
+    assert stubborn.killed is True
+    assert processes == []
+    assert shell.errors == ["Could not confirm all services stopped; restart aborted."]
+
+
+def test_restart_validates_endpoints_before_stopping(launched):
+    _processes, _posts = launched
+    shell = ServiceHarness()
+    running = Process([])
+    shell.daphne_server_process = running
+
+    result = shell._restart_services(
+        host="127.0.0.1", api_port=8888, ws_port=8888, mcp_host="127.0.0.1", mcp_port=9900,
+    )
+
+    assert result is False
+    assert running.terminated is False
+    assert shell.daphne_server_process is running
+    assert shell.errors == ["--api-port, --ws-port, and --mcp-port must use distinct ports"]
+
+
+def test_successful_start_remembers_endpoints(monkeypatch, launched):
+    _processes, _posts = launched
+    monkeypatch.setattr(django_commands, "settings", SimpleNamespace(IOTSPLOIT_RUNTIME="local"))
+    shell = ServiceHarness()
+
+    result = shell._start_services(
+        host="0.0.0.0", api_port=8080, ws_port=8081, mcp_host="127.0.0.1", mcp_port=19900,
+    )
+
+    assert result is True
+    assert shell._service_start_options == {
+        "host": "0.0.0.0",
+        "api_port": 8080,
+        "ws_port": 8081,
+        "mcp_host": "127.0.0.1",
+        "mcp_port": 19900,
+    }
+
+
+def test_failed_initialization_preserves_remembered_endpoints(monkeypatch, launched):
+    _processes, _posts = launched
+    monkeypatch.setattr(django_commands, "settings", SimpleNamespace(IOTSPLOIT_RUNTIME="local"))
+    monkeypatch.setattr(
+        "requests.post", lambda _url, **_kwargs: SimpleNamespace(status_code=500, text="boom")
+    )
+    shell = ServiceHarness()
+    shell._service_start_options = {
+        "host": "127.0.0.1",
+        "api_port": 8888,
+        "ws_port": 9999,
+        "mcp_host": "127.0.0.1",
+        "mcp_port": 9900,
+    }
+    remembered = dict(shell._service_start_options)
+
+    result = shell._start_services(
+        host="0.0.0.0", api_port=8080, ws_port=8081, mcp_host="127.0.0.1", mcp_port=19900,
+    )
+
+    assert result is False
+    assert shell._service_start_options == remembered

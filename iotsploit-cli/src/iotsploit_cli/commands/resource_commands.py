@@ -34,12 +34,24 @@ def _port(value):
     return port
 
 
-def add_service_start_arguments(parser):
-    parser.add_argument("--host", type=_ipv4_address, default="127.0.0.1", help="API/WebSocket bind address")
-    parser.add_argument("--api-port", type=_port, default=8888, help="HTTP API port")
-    parser.add_argument("--ws-port", type=_port, default=9999, help="WebSocket port")
-    parser.add_argument("--mcp-host", type=_ipv4_address, default="127.0.0.1", help="MCP bind address")
-    parser.add_argument("--mcp-port", type=_port, default=9900, help="MCP HTTP port")
+SERVICE_START_DEFAULTS = {
+    "host": "127.0.0.1",
+    "api_port": 8888,
+    "ws_port": 9999,
+    "mcp_host": "127.0.0.1",
+    "mcp_port": 9900,
+}
+
+
+def add_service_start_arguments(parser, *, use_defaults=True):
+    def default(name):
+        return SERVICE_START_DEFAULTS[name] if use_defaults else None
+
+    parser.add_argument("--host", type=_ipv4_address, default=default("host"), help="API/WebSocket bind address")
+    parser.add_argument("--api-port", type=_port, default=default("api_port"), help="HTTP API port")
+    parser.add_argument("--ws-port", type=_port, default=default("ws_port"), help="WebSocket port")
+    parser.add_argument("--mcp-host", type=_ipv4_address, default=default("mcp_host"), help="MCP bind address")
+    parser.add_argument("--mcp-port", type=_port, default=default("mcp_port"), help="MCP HTTP port")
 
 
 def service_start_kwargs(args):
@@ -137,6 +149,9 @@ service_start = service_sub.add_parser("start", help="start backend services")
 add_service_start_arguments(service_start)
 service_start.set_defaults(local_handler="service_start")
 service_sub.add_parser("stop", help="stop backend services").set_defaults(handler="do_stop_server")
+service_restart = service_sub.add_parser("restart", help="restart backend services")
+add_service_start_arguments(service_restart, use_defaults=False)
+service_restart.set_defaults(local_handler="service_restart")
 service_sub.add_parser("status", help="show backend service status").set_defaults(local_handler="service_status")
 
 wifi_parser = _parser("Manage Wi-Fi connectivity")
@@ -206,6 +221,15 @@ class ResourceCommands(BaseCommands):
 
     def _service_start(self, args):
         return self._start_services(**service_start_kwargs(args))
+
+    def _service_restart(self, args):
+        options = dict(SERVICE_START_DEFAULTS)
+        options.update(getattr(self, "_service_start_options", None) or {})
+        for name in options:
+            value = getattr(args, name, None)
+            if value is not None:
+                options[name] = value
+        return self._restart_services(**options)
 
     def _config_set(self, args):
         if not args.log_level and not args.log_format:

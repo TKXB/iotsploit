@@ -74,6 +74,7 @@ RESOURCE_SPECS: Tuple[ResourceSpec, ...] = (
     ResourceSpec("service", "Control IoTSploit background services", (
         _action("start", "Start backend services", "runserver"),
         _action("stop", "Stop backend services", "stop_server"),
+        _action("restart", "Restart backend services"),
         _action("status", "Show backend service status"),
     )),
     ResourceSpec("priv", "Inspect or manage the bounded privileged helper", (

@@ -186,6 +186,7 @@ class SAT_Shell(SAT_Shell_Base):
         self.celery_worker_process = None
         self.interactive_worker_process = None
         self.streaming_worker_process = None
+        self._service_start_options = None
         
         # The Django composition root selects the runner for this runtime.
         self.plugin_manager = get_exploit_plugin_manager()

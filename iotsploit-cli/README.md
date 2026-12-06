@@ -43,7 +43,13 @@ The same options are available inside the shell:
 
 `--host` controls the API and WebSocket listeners. MCP remains on loopback by
 default because it does not authenticate incoming requests; expose it only on
-a protected network. All ports must be distinct.
+a protected network. The API, WebSocket, and MCP ports must be distinct.
+
+`service restart` stops the running suite and starts it again. With no options
+it reuses the endpoints of the last successful start in the same shell session;
+any option overrides that field. If the suite is not running, restart simply
+starts it. Restart verifies the new endpoints before stopping anything and
+aborts if the running services cannot be confirmed stopped.
 
 Background service stdout and stderr are appended to per-service files in
 `IOTSPLOIT_SERVICE_LOG_DIR`, including `mcp.log` and `daphne.log`. When unset,
@@ -80,6 +86,7 @@ firmware flash <firmware> <device>
 plugin run <plugin>
 target export [file]
 service status
+service restart
 ```
 
 The top-level resources are `host`, `device`, `driver`, `firmware`, `plugin`,
@@ -118,7 +125,7 @@ resource's actions.
 | Escape | Close the menu and retain the current input text |
 | Backspace to empty | Close the menu |
 | Space after a resource | Show the resource's actions |
-| Space after `service start` | Show the available endpoint options |
+| Space after `service start` or `service restart` | Show the available endpoint options |
 | Space after another action | Close the menu and allow argument entry |
 | Ctrl+C | Cancel the current input (normal shell behavior) |
 | Ctrl+D on empty line | Exit the shell (normal EOF behavior) |

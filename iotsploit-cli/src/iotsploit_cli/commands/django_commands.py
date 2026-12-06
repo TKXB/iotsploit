@@ -5,6 +5,7 @@ from cmd2 import ansi
 import sys
 import subprocess
 import time
+import signal
 from .base_commands import BaseCommands
 from iotsploit_cli import output
 from iotsploit_core.utils import iots_logger
@@ -25,6 +26,72 @@ logger = iots_logger.get_logger(__name__)
 
 runserver_parser = cmd2.Cmd2ArgumentParser(description="Start the backend service suite")
 add_service_start_arguments(runserver_parser)
+
+
+SERVICE_PROCESS_ATTRIBUTES = (
+    "django_server_process",
+    "daphne_server_process",
+    "mcp_bridge_process",
+    "celery_worker_process",
+    "interactive_worker_process",
+    "streaming_worker_process",
+)
+
+# These processes are launched with start_new_session=True, so their pid is
+# also the process-group id and the group can still be signalled after the
+# leader exits.
+PROCESS_GROUP_ATTRIBUTES = frozenset({"mcp_bridge_process"})
+
+SHUTDOWN_TIMEOUT = 10.0
+KILL_TIMEOUT = 5.0
+DEVICE_CLEANUP_TIMEOUT = 5.0
+INITIALIZE_REQUEST_TIMEOUT = 5.0
+
+
+def _process_is_alive(process):
+    return process is not None and process.poll() is None
+
+
+def _process_group_is_alive(process):
+    if process is None:
+        return False
+    if os.name != "posix":
+        return _process_is_alive(process)
+    # Reap an exited leader before checking whether any group members remain.
+    process.poll()
+    try:
+        os.killpg(process.pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _signal_process_group(process, sig):
+    if os.name == "posix":
+        try:
+            os.killpg(process.pid, sig)
+            return
+        except ProcessLookupError:
+            return
+        except (AttributeError, OSError):
+            pass
+    if sig == getattr(signal, "SIGKILL", None) and hasattr(process, "kill"):
+        process.kill()
+    else:
+        process.terminate()
+
+
+def _wait_for_exit(process, *, group, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        alive = _process_group_is_alive(process) if group else _process_is_alive(process)
+        if not alive:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
 
 
 def _configure_local_package_access(env, api_url, ws_url):
@@ -121,15 +188,21 @@ class DjangoCommands(BaseCommands):
         'Start the local or distributed backend runtime in the background'
         return self._start_services(**service_start_kwargs(args))
 
-    def _start_services(self, *, host, api_port, ws_port, mcp_host, mcp_port):
+    def _validate_service_endpoints(self, *, api_port, ws_port, mcp_port):
         ports = (api_port, ws_port, mcp_port)
         if len(set(ports)) != len(ports):
             self.perror("--api-port, --ws-port, and --mcp-port must use distinct ports")
             return False
 
+        return True
+
+    def _start_services(self, *, host, api_port, ws_port, mcp_host, mcp_port):
+        if not self._validate_service_endpoints(api_port=api_port, ws_port=ws_port, mcp_port=mcp_port):
+            return False
+
         if self.django_server_process or self.daphne_server_process:
             self.poutput("Servers are already running.")
-            return
+            return False
 
         try:
             distributed = settings.IOTSPLOIT_RUNTIME == "distributed"
@@ -306,20 +379,17 @@ class DjangoCommands(BaseCommands):
             import requests
             max_retries = 30
             retry_interval = 1
-            
+
             logger.debug("Waiting for HTTP server to be available...")
-            for i in range(max_retries):
+            ready = False
+            for attempt in range(max_retries):
                 try:
                     response = requests.post(
-                        f'{api_base_url}/api/initialize_devices/')
-                    if response.status_code == 200:
-                        logger.debug("Devices initialized successfully via HTTP API")
-                        break
-                    else:
-                        logger.error(f"Failed to initialize devices: {response.text}")
-                        break
+                        f'{api_base_url}/api/initialize_devices/',
+                        timeout=INITIALIZE_REQUEST_TIMEOUT,
+                    )
                 except requests.exceptions.ConnectionError:
-                    if i < max_retries - 1:
+                    if attempt < max_retries - 1:
                         time.sleep(retry_interval)
                     else:
                         logger.error("HTTP server did not become available in time")
@@ -327,82 +397,156 @@ class DjangoCommands(BaseCommands):
                 except Exception as e:
                     logger.error(f"Error initializing devices: {str(e)}")
                     break
-            
-            return None
-        
+
+                if response.status_code == 200:
+                    logger.debug("Devices initialized successfully via HTTP API")
+                    ready = True
+                else:
+                    logger.error(f"Failed to initialize devices: {response.text}")
+                break
+
+            if not ready:
+                return False
+
+            self._service_start_options = {
+                "host": host,
+                "api_port": api_port,
+                "ws_port": ws_port,
+                "mcp_host": mcp_host,
+                "mcp_port": mcp_port,
+            }
+            return True
+
         except Exception as e:
             logger.error(f"Failed to start servers: {str(e)}")
             logger.debug("Detailed traceback:", exc_info=True)
             return False
 
+    def _services_running(self):
+        return any(
+            _process_is_alive(getattr(self, attribute, None))
+            for attribute in SERVICE_PROCESS_ATTRIBUTES
+        )
+
+    def _cleanup_devices(self):
+        # Only attempt HTTP cleanup if the Django server process is still alive
+        api_process = self.django_server_process or self.daphne_server_process
+        if not (api_process and api_process.poll() is None):
+            logger.debug("Django server not running, skipping HTTP device cleanup")
+            return
+
+        import requests
+        try:
+            api_base_url = getattr(self, "_service_api_base_url", "http://127.0.0.1:8888")
+            response = requests.post(
+                f'{api_base_url}/api/cleanup_devices/',
+                timeout=DEVICE_CLEANUP_TIMEOUT,
+            )
+            if response.status_code == 200:
+                logger.debug("Devices cleaned up successfully via HTTP API")
+            else:
+                logger.error(f"Failed to cleanup devices: {response.text}")
+        except requests.exceptions.ConnectionError:
+            logger.warning("Could not reach HTTP server for device cleanup")
+        except Exception as e:
+            logger.error(f"Error during device cleanup: {str(e)}")
+
+    def _stop_services(self):
+        """Terminate every service and confirm it is gone.
+
+        Returns False when any process or process group survives the shutdown
+        deadline, in which case the process attributes are left in place.
+        """
+        targets = []
+        for attribute in SERVICE_PROCESS_ATTRIBUTES:
+            process = getattr(self, attribute, None)
+            if process is not None:
+                targets.append((attribute, process, attribute in PROCESS_GROUP_ATTRIBUTES))
+
+        for attribute, process, group in targets:
+            try:
+                if group:
+                    terminate_process_group(process)
+                else:
+                    process.terminate()
+            except ProcessLookupError:
+                pass
+            except Exception as e:
+                logger.error(f"Failed to terminate {attribute}: {e}")
+
+        survivors = [
+            target
+            for target in targets
+            if not _wait_for_exit(target[1], group=target[2], timeout=SHUTDOWN_TIMEOUT)
+        ]
+        for attribute, process, group in survivors:
+            logger.warning("Escalating termination of %s", attribute)
+            try:
+                if group:
+                    _signal_process_group(process, getattr(signal, "SIGKILL", signal.SIGTERM))
+                else:
+                    process.kill()
+            except ProcessLookupError:
+                pass
+            except Exception as e:
+                logger.error(f"Failed to kill {attribute}: {e}")
+
+        remaining = [
+            target
+            for target in survivors
+            if not _wait_for_exit(target[1], group=target[2], timeout=KILL_TIMEOUT)
+        ]
+        if remaining:
+            logger.error(
+                "Could not confirm shutdown of: %s",
+                ", ".join(attribute for attribute, _process, _group in remaining),
+            )
+            return False
+
+        for attribute, _process, _group in targets:
+            setattr(self, attribute, None)
+        return True
+
+    def _restart_services(self, **options):
+        if not self._validate_service_endpoints(
+            api_port=options["api_port"],
+            ws_port=options["ws_port"],
+            mcp_port=options["mcp_port"],
+        ):
+            return False
+
+        running = self._services_running()
+        self._cleanup_devices()
+        if not self._stop_services():
+            self.perror("Could not confirm all services stopped; restart aborted.")
+            return False
+
+        self._close_service_log_files()
+        if running:
+            self.poutput("Services stopped; restarting...")
+        else:
+            self.poutput("Services were not running; starting...")
+
+        ready = self._start_services(**options)
+        if ready is not True:
+            self.perror("Service restart did not reach a ready state.")
+        return ready is True
+
     @cmd2.with_category('Django Commands')
     def do_stop_server(self, arg):
         'Stop Django development server, Daphne WebSocket server, MCP HTTP server, and Celery worker'
         try:
-            # Cleanup devices using the HTTP endpoint.
-            # Only attempt HTTP cleanup if the Django server process is still alive
-            api_process = self.django_server_process or self.daphne_server_process
-            if api_process and api_process.poll() is None:
-                import requests
-                try:
-                    api_base_url = getattr(self, "_service_api_base_url", "http://127.0.0.1:8888")
-                    response = requests.post(f'{api_base_url}/api/cleanup_devices/')
-                    if response.status_code == 200:
-                        logger.debug("Devices cleaned up successfully via HTTP API")
-                    else:
-                        logger.error(f"Failed to cleanup devices: {response.text}")
-                except requests.exceptions.ConnectionError:
-                    logger.warning("Could not reach HTTP server for device cleanup")
-                except Exception as e:
-                    logger.error(f"Error during device cleanup: {str(e)}")
-            else:
-                logger.debug("Django server not running, skipping HTTP device cleanup")
-            
-            # Stop the servers
-            if self.django_server_process:
-                self.django_server_process.terminate()
-                self.django_server_process = None
-            
-            if self.daphne_server_process:
-                self.daphne_server_process.terminate()
-                self.daphne_server_process = None
-            
-            if self.mcp_bridge_process:
-                try:
-                    # Terminate the entire process group so that child processes
-                    # such as sat_fastmcp are also stopped.
-                    terminate_process_group(self.mcp_bridge_process)
-                except ProcessLookupError:
-                    # Process already gone
-                    pass
-                except Exception as e:
-                    logger.error(f"Failed to terminate MCP bridge process group: {e}")
-                finally:
-                    self.mcp_bridge_process = None
-            
-            if self.celery_worker_process:
-                self.celery_worker_process.terminate()
-                self.celery_worker_process = None
-
-            if getattr(self, 'interactive_worker_process', None):
-                self.interactive_worker_process.terminate()
-                self.interactive_worker_process = None
-
-            if getattr(self, 'streaming_worker_process', None):
-                self.streaming_worker_process.terminate()
-                self.streaming_worker_process = None
+            self._cleanup_devices()
+            running = self._services_running()
+            if not self._stop_services():
+                self.perror("Could not confirm all services stopped.")
+                return
 
             self._close_service_log_files()
-            
-            if not any([self.django_server_process, self.daphne_server_process, 
-                        getattr(self, 'mcp_bridge_process', None),
-                        getattr(self, 'celery_worker_process', None),
-                        getattr(self, 'interactive_worker_process', None),
-                        getattr(self, 'streaming_worker_process', None)]):
+            if running:
                 self.poutput("Services stopped.")
             else:
-                logger.error("No servers were running.")
-                
+                self.poutput("No services were running.")
         except Exception as e:
             logger.error(f"Error stopping servers: {str(e)}")
             logger.debug("Detailed error:", exc_info=True)

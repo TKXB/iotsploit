@@ -348,6 +348,7 @@ class CommandPaletteCompleter(Completer):
         command_path = tuple(stripped.lower().split())
         prompt_for_service_options = text.endswith(" ") and command_path in {
             ("service", "start"),
+            ("service", "restart"),
             ("runserver",),
         }
 

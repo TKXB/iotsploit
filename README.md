@@ -208,6 +208,15 @@ MCP remains bound to `127.0.0.1` unless `--mcp-host` is set explicitly. Its HTTP
 endpoint does not authenticate incoming requests, so protect it before binding it
 to a LAN address or `0.0.0.0`. The API, WebSocket, and MCP ports must be distinct.
 
+Restart the running suite without leaving the shell:
+
+```text
+<IoX_SHELL> service restart
+```
+
+With no options, restart reuses the endpoints of the last successful start and
+accepts the same endpoint options as `service start` to override them.
+
 ### 5. Development Setup from Source
 
 ```bash

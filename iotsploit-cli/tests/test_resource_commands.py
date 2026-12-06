@@ -49,6 +49,9 @@ class ResourceShell(cmd2.Cmd, ResourceCommands):
     def _start_services(self, **options):
         self.calls.append(("start_services", options))
 
+    def _restart_services(self, **options):
+        self.calls.append(("restart_services", options))
+
     def complete_firmware(self, text, line, begidx, endidx):
         """Stand-in for a cmd2 argument completer on the legacy command."""
         return [name for name in ("esp32_blink", "esp32_wifi") if name.startswith(text)]
@@ -172,6 +175,83 @@ def test_service_start_rejects_invalid_endpoints(command):
     assert shell.calls == []
 
 
+def test_service_restart_reuses_last_successful_endpoints():
+    shell = ResourceShell()
+    shell._service_start_options = {
+        "host": "0.0.0.0",
+        "api_port": 8080,
+        "ws_port": 8081,
+        "mcp_host": "192.0.2.10",
+        "mcp_port": 9901,
+    }
+
+    shell.onecmd_plus_hooks("service restart")
+
+    assert shell.calls == [("restart_services", shell._service_start_options)]
+
+
+def test_service_restart_overrides_only_named_endpoints():
+    shell = ResourceShell()
+    shell._service_start_options = {
+        "host": "0.0.0.0",
+        "api_port": 8080,
+        "ws_port": 8081,
+        "mcp_host": "192.0.2.10",
+        "mcp_port": 9901,
+    }
+
+    shell.onecmd_plus_hooks("service restart --api-port 9090")
+
+    assert shell.calls == [
+        (
+            "restart_services",
+            {
+                "host": "0.0.0.0",
+                "api_port": 9090,
+                "ws_port": 8081,
+                "mcp_host": "192.0.2.10",
+                "mcp_port": 9901,
+            },
+        )
+    ]
+
+
+def test_service_restart_falls_back_to_defaults_when_never_started():
+    shell = ResourceShell()
+
+    shell.onecmd_plus_hooks("service restart")
+
+    assert shell.calls == [
+        (
+            "restart_services",
+            {
+                "host": "127.0.0.1",
+                "api_port": 8888,
+                "ws_port": 9999,
+                "mcp_host": "127.0.0.1",
+                "mcp_port": 9900,
+            },
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "command",
+    (
+        "service restart --host not-an-ip",
+        "service restart --api-port 0",
+        "service restart --ws-port 65536",
+        "service restart --mcp-port not-a-port",
+    ),
+)
+def test_service_restart_rejects_invalid_endpoints(command):
+    shell = ResourceShell()
+
+    shell.onecmd_plus_hooks(command)
+
+    assert shell.calls == []
+
+
 def test_palette_only_shows_canonical_top_level_commands():
     shell = ResourceShell()
     catalog = CommandCatalog(shell)
@@ -234,6 +314,23 @@ def test_palette_prompts_for_service_start_options_after_the_action():
     shell = ResourceShell()
     completer = CommandPaletteCompleter(shell, CommandCatalog(shell), Cmd2CompletionAdapter(shell))
     document = Document(text="service start ", cursor_position=14)
+    event = CompleteEvent(text_inserted=True, completion_requested=False)
+
+    completions = list(completer.get_completions(document, event))
+
+    assert [completion.text for completion in completions] == [
+        "--api-port",
+        "--host",
+        "--mcp-host",
+        "--mcp-port",
+        "--ws-port",
+    ]
+
+
+def test_palette_prompts_for_service_restart_options_after_the_action():
+    shell = ResourceShell()
+    completer = CommandPaletteCompleter(shell, CommandCatalog(shell), Cmd2CompletionAdapter(shell))
+    document = Document(text="service restart ", cursor_position=16)
     event = CompleteEvent(text_inserted=True, completion_requested=False)
 
     completions = list(completer.get_completions(document, event))
