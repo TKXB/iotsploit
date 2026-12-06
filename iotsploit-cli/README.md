@@ -32,7 +32,7 @@ Choose the backend and MCP listening addresses when the defaults are not suitabl
 ```bash
 iotsploit --runserver \
   --host 0.0.0.0 --api-port 8080 --ws-port 8081 \
-  --mcp-host 127.0.0.1 --mcp-port 9901
+  --mcp-host 127.0.0.1 --mcp-port 9900
 ```
 
 The same options are available inside the shell:

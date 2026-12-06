@@ -20,24 +20,10 @@ Hosts that start Daphne/Uvicorn directly bypass the CLI and must migrate first:
 poetry run python -m django migrate --settings=iotsploit_django.settings.dev
 ```
 
-The existing service launcher now starts full MCP on the configured MCP port
-(default 9900) and inspection MCP on the next port (default 9901). The inspection
-instance always binds to loopback. `IOTSPLOIT_MCP_READONLY_PORT` overrides its
-port; it must differ from the API, WebSocket, and full MCP ports.
-
-For separately supervised services, start inspection MCP explicitly:
-
-```bash
-IOTSPLOIT_MCP_READONLY=1 poetry run iotsploit-mcp http --host 127.0.0.1 --port 9901
-```
-
-`IOTSPLOIT_MCP_READONLY_URL` configures the assistant's inspection endpoint.
-`IOTSPLOIT_MCP_URL` is used only by the explicitly confirmed Scan devices action.
-API model calls, CLI agents, and the four inspection quick actions use the
-inspection endpoint. The assistant refuses a server advertising known write
-tools; it never falls back to the full endpoint. Inspection mode omits
-`scan_devices` and all tools registered by `register_write_tools`, including
-device commands and driver enablement. Full MCP keeps its existing behavior.
+The service launcher starts one MCP listener on the configured port
+(default 9900). API model calls and local CLI chats run directly through the
+selected model. Only the explicitly confirmed Scan devices action uses
+`IOTSPLOIT_MCP_URL`.
 
 Use one ASGI worker. For hosts supervised directly with Uvicorn, enable ASGI
 lifespan handling so shutdown cancels the runtime's active turns. Conversations
@@ -57,11 +43,10 @@ graceful child cleanup.
   suite on trusted interfaces or behind authenticated access controls.
 - One active turn per conversation. Client-provided turn UUIDs are idempotency
   keys. Replay merges by sequence and reconnect never resubmits a prompt.
-- OpenAI-compatible (including custom/Ollama), Azure, and Anthropic streaming
-  loops with provider-native history, tool-result continuation, an eight-round
-  cap and five-minute deadline. Google configurations receive an explicit
-  unsupported-tools message. Direct quick-action results become context for
-  follow-up questions. No API key is needed for quick actions.
+- OpenAI-compatible (including custom/Ollama), Azure, and Anthropic text
+  streaming with conversation history and a five-minute deadline. The confirmed
+  scan result becomes context for follow-up questions. Scanning works without
+  an API key.
 - Cached discovery of every PATH candidate, versions, minimum-version errors,
   manual paths, and refresh. Highest supported version appears first within
   each engine; explicitly selected paths are preserved in conversations.
@@ -87,7 +72,7 @@ Commands:
 | `session.load` | `session_id`, optional integer `after` sequence |
 | `turn.send` | `session_id`, unique UUID `turn_id`, `text` (1–32000 characters) |
 | `turn.cancel` | `session_id` |
-| `quick_action.run` | `session_id`, unique UUID `turn_id`, `action`; scanning also requires `confirmed: true` |
+| `quick_action.run` | `session_id`, unique UUID `turn_id`, `action: "scan_devices"`, `confirmed: true` |
 | `discovery.refresh` | optional `manual: {engine, path}` |
 
 `session.loaded` carries `session`, stored `events`, and current `running`
@@ -109,11 +94,10 @@ cannot be selected. Discovery does not make inference requests.
 Each conversation uses a private working directory under
 `~/.local/state/iotsploit/assistant` (override with
 `IOTSPLOIT_ASSISTANT_STATE_DIR`). Claude uses restricted/bare mode, no built-in
-tools, and exclusive MCP configuration. Codex uses a private CODEX_HOME,
+tools, and an empty exclusive MCP configuration. Codex uses a private CODEX_HOME,
 read-only sandbox, no approval grants, disabled shell/unified execution,
-plugins/apps/browser/code-mode/multi-agent features, and inspection MCP.
-OpenCode uses private configuration/data directories, deny-by-default tool
-permissions with only `iotsploit_*` allowed, and inspection MCP. Only the
+and disabled plugins/apps/browser/code-mode/multi-agent features.
+OpenCode uses private configuration/data directories and denies all tools. Only the
 existing credential file is copied into Codex/OpenCode's private state; user
 configuration is never edited. Private copies may need a new conversation
 after the user signs in again. Do not commit or share the state directory.
@@ -141,11 +125,10 @@ the standalone Toolkit scanner is unaffected.
 ## Validation
 
 Focused tests cover stored event order/client isolation, native adapter config,
-shadowed binary selection, Codex resume/permission denial, API tool-result
-continuation for both provider formats, runtime cancellation/idempotency,
-inspection dispatch refusal, and service-launcher endpoint wiring. Flutter
-tests cover replay deduplication, conversation isolation, quick actions without
-an API configuration, scan confirmation, and phone layouts in both themes.
+shadowed binary selection, Codex resume/permission denial, text streaming and existing history for both provider formats, runtime
+cancellation/idempotency, and service-launcher endpoint wiring. Flutter tests
+cover replay deduplication, conversation isolation, scan confirmation without
+an API configuration, and phone layouts in both themes.
 The installed Codex 0.160 initialize/thread-start handshake was checked without
 requesting inference. Paid model access and real hardware operations require
 operator-configured services and are not exercised by the deterministic gates.

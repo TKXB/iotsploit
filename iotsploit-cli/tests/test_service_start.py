@@ -83,7 +83,8 @@ def launched(monkeypatch):
     return processes, posts
 
 
-def test_local_runtime_applies_custom_listener_and_client_endpoints(monkeypatch, launched):
+@pytest.mark.parametrize("mcp_port", [9900, 19900])
+def test_local_runtime_launches_one_mcp_listener(monkeypatch, launched, mcp_port):
     processes, posts = launched
     monkeypatch.setattr(django_commands, "settings", SimpleNamespace(IOTSPLOIT_RUNTIME="local"))
     shell = ServiceHarness()
@@ -93,7 +94,7 @@ def test_local_runtime_applies_custom_listener_and_client_endpoints(monkeypatch,
         api_port=8080,
         ws_port=8081,
         mcp_host="0.0.0.0",
-        mcp_port=9901,
+        mcp_port=mcp_port,
     )
 
     assert result is None
@@ -118,15 +119,12 @@ def test_local_runtime_applies_custom_listener_and_client_endpoints(monkeypatch,
             "--host",
             "0.0.0.0",
             "--port",
-            "9901",
+            str(mcp_port),
         ],
-        [django_commands.sys.executable, "-m", "iotsploit_mcp.cli", "http", "--host", "127.0.0.1", "--port", "9902"],
     ]
     assert posts == ["http://127.0.0.1:8080/api/initialize_devices/"]
-    assert processes[0].kwargs["env"]["IOTSPLOIT_MCP_URL"] == "http://127.0.0.1:9901/mcp"
+    assert processes[0].kwargs["env"]["IOTSPLOIT_MCP_URL"] == f"http://127.0.0.1:{mcp_port}/mcp"
     assert processes[1].kwargs["env"]["IOTSPLOIT_DJANGO_API_BASE_URL"] == "http://127.0.0.1:8080"
-    assert processes[2].kwargs["env"]["IOTSPLOIT_MCP_READONLY"] == "1"
-    assert processes[0].kwargs["env"]["IOTSPLOIT_MCP_READONLY_URL"] == "http://127.0.0.1:9902/mcp"
 
 
 def test_distributed_runtime_applies_custom_api_and_websocket_endpoints(monkeypatch, launched):

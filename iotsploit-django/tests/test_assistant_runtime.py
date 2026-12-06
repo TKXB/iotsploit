@@ -1,11 +1,11 @@
-"""Assistant turns must keep context, deny writes, and never replay execution."""
+"""Assistant turns keep text context and never replay execution."""
 
 import asyncio
 import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 import uuid
 
 import django
@@ -47,21 +47,22 @@ def test_cli_configuration_excludes_shell_and_inherited_tools(tmp_path, monkeypa
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "user-data"))
     folder = tmp_path / "conversation"
 
-    args, env = agents.prepare(engine, folder, "http://127.0.0.1:9901/mcp", "session-123")
+    args, env = agents.prepare(engine, folder, "session-123")
 
     if engine == "claude":
         assert args[args.index("--tools") + 1] == ""
         assert "--restricted" in args and "--strict-mcp-config" in args and "--bare" in args
         assert args[args.index("--resume") + 1] == "session-123"
-        assert json.loads((folder / "mcp.json").read_text())["mcpServers"]["iotsploit"]["url"].endswith("9901/mcp")
+        assert json.loads((folder / "mcp.json").read_text()) == {"mcpServers": {}}
     elif engine == "codex":
         config = (folder / "codex" / "config.toml").read_text()
         assert 'sandbox_mode = "read-only"' in config
         assert "shell_tool = false" in config and "apps = false" in config
+        assert "mcp_servers" not in config
         assert env["CODEX_HOME"] != str(tmp_path / "user-codex")
     else:
         config = json.loads((folder / "opencode.json").read_text())
-        assert config["permission"] == {"*": "deny", "iotsploit_*": "allow"}
+        assert config == {"permission": {"*": "deny"}, "mcp": {}}
         assert env["OPENCODE_CONFIG"] != "untrusted-project.json"
         assert env["XDG_CONFIG_HOME"].startswith(str(folder))
         assert "--session" in args
@@ -88,107 +89,51 @@ def test_discovery_lists_shadowed_binaries_in_version_order(tmp_path, monkeypatc
     assert len({r["path"] for r in codex}) == 2
 
 
-def test_api_tool_results_feed_back_into_the_model(monkeypatch):
+@pytest.mark.parametrize("finish_reason", ["stop", "length", None])
+def test_openai_streams_text_without_mcp(monkeypatch, finish_reason):
     import openai
 
-    async def scenario():
-        calls = []
-        responses = [
-            SimpleNamespace(
-                choices=[
-                    SimpleNamespace(
-                        finish_reason="tool_calls",
-                        message=SimpleNamespace(
-                            content=None,
-                            tool_calls=[
-                                SimpleNamespace(
-                                    id="call-device", function=SimpleNamespace(name="list_devices", arguments="{}")
-                                )
-                            ],
-                            model_dump=lambda **kw: {
-                                "role": "assistant",
-                                "tool_calls": [
-                                    {
-                                        "id": "call-device",
-                                        "type": "function",
-                                        "function": {"name": "list_devices", "arguments": "{}"},
-                                    }
-                                ],
-                            },
-                        ),
-                    )
-                ]
-            ),
-            SimpleNamespace(
-                choices=[
-                    SimpleNamespace(
-                        finish_reason="stop",
-                        message=SimpleNamespace(
-                            content="The device is an ESP32.",
-                            tool_calls=[],
-                            model_dump=lambda **kw: {"role": "assistant", "content": "The device is an ESP32."},
-                        ),
-                    )
-                ]
-            ),
-        ]
+    async def chunks():
+        for text, reason in [("Hello", None), (None, finish_reason)]:
+            yield SimpleNamespace(
+                choices=[SimpleNamespace(finish_reason=reason, delta=SimpleNamespace(content=text))]
+            )
 
-        async def completion(**kwargs):
-            calls.append(kwargs)
-            response = responses.pop(0)
-            message = response.choices[0].message
+    class Client:
+        chat = SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(side_effect=lambda **kw: chunks())))
 
-            async def chunks():
-                tool_calls = [SimpleNamespace(index=0, id=c.id, function=c.function) for c in message.tool_calls]
-                yield SimpleNamespace(
-                    choices=[
-                        SimpleNamespace(
-                            finish_reason=None, delta=SimpleNamespace(content=message.content, tool_calls=tool_calls)
-                        )
-                    ]
-                )
-                yield SimpleNamespace(
-                    choices=[
-                        SimpleNamespace(
-                            finish_reason=response.choices[0].finish_reason,
-                            delta=SimpleNamespace(content=None, tool_calls=None),
-                        )
-                    ]
-                )
+        async def __aenter__(self):
+            return self
 
-            return chunks()
+        async def __aexit__(self, *args):
+            pass
 
-        class Client:
-            chat = SimpleNamespace(completions=SimpleNamespace(create=completion))
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kwargs: Client())
+    history = [
+        {"role": "user", "content": "Earlier question"},
+        {"role": "assistant", "content": None, "tool_calls": [{}]},
+        {"role": "tool", "tool_call_id": "call-1", "content": "Earlier result"},
+        {"role": "user", "content": "Follow up"},
+    ]
+    session = SimpleNamespace(history=history)
+    config = SimpleNamespace(
+        provider="openai", model_name="model", api_url="https://example.test/v1", extra_config={},
+        get_api_key=lambda: "test-key",
+    )
+    emit = AsyncMock()
 
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                pass
-
-        monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kwargs: Client())
-        tools = SimpleNamespace(tools=[], call=AsyncMock(return_value=('{"devices":["ESP32"]}', False)))
-        session = SimpleNamespace(history=[{"role": "user", "content": "List devices"}])
-        config = SimpleNamespace(
-            provider="openai",
-            model_name="model",
-            api_url="https://example.test/v1",
-            extra_config={},
-            get_api_key=lambda: "test-key",
-        )
-
-        await providers.api_turn(session, config, tools, AsyncMock())
-
-        assert calls[1]["messages"][-1] == {
-            "role": "tool",
-            "tool_call_id": "call-device",
-            "content": '{"devices":["ESP32"]}',
-        }
-        assert session.history[-1]["content"] == "The device is an ESP32."
-        assert session.history[0]["content"] == "List devices"
-
-    asyncio.run(scenario())
+    if finish_reason == "stop":
+        asyncio.run(providers.api_turn(session, config, emit))
+        assert session.history == [history[0], history[-1], {"role": "assistant", "content": "Hello"}]
+    else:
+        message = "output limit reached" if finish_reason == "length" else "stream ended"
+        with pytest.raises(ValueError, match=message):
+            asyncio.run(providers.api_turn(session, config, emit))
+        assert session.history is history
+    request = Client.chat.completions.create.await_args.kwargs
+    assert "tools" not in request
+    assert request["messages"][1:] == [history[0], history[-1]]
+    emit.assert_awaited_once_with("text.delta", {"text": "Hello"})
 
 
 def test_runtime_cancels_and_replayed_turn_ids_do_not_execute(monkeypatch):
@@ -207,23 +152,12 @@ def test_runtime_cancels_and_replayed_turn_ids_do_not_execute(monkeypatch):
             started.set()
             await asyncio.Event().wait()
 
-        class Tools:
-            def __init__(self, *args, **kwargs):
-                pass
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                pass
-
         monkeypatch.setattr(store, "append", append)
         monkeypatch.setattr(
             store, "has_turn", AsyncMock(side_effect=lambda sid, tid: any(e["turn_id"] == tid for e in events))
         )
         monkeypatch.setattr(store, "save_context", AsyncMock())
         monkeypatch.setattr(store, "config", AsyncMock())
-        monkeypatch.setattr(runtime_module, "McpTools", Tools)
         monkeypatch.setattr(runtime_module, "api_turn", execute)
         command = {"type": "turn.send", "turn_id": str(uuid.uuid4()), "text": "List devices"}
 
@@ -284,128 +218,56 @@ def test_codex_protocol_resumes_and_never_grants_permissions(status):
     asyncio.run(scenario())
 
 
-def test_anthropic_tool_result_is_a_user_content_block(monkeypatch):
+def test_anthropic_streams_text_with_legacy_conversation(monkeypatch):
     import anthropic
 
-    async def scenario():
-        requests = []
-        tool = SimpleNamespace(
-            type="tool_use",
-            id="call-1",
-            name="list_devices",
-            input={},
-            model_dump=lambda **kwargs: {"type": "tool_use", "id": "call-1", "name": "list_devices", "input": {}},
-        )
-        text = SimpleNamespace(
-            type="text", text="ESP32 found", model_dump=lambda **kwargs: {"type": "text", "text": "ESP32 found"}
-        )
+    class Stream:
+        async def __aenter__(self):
+            return self
 
-        class Stream:
-            def __init__(self, block):
-                self.block = block
+        async def __aexit__(self, *args):
+            pass
 
-            async def __aenter__(self):
-                return self
+        @property
+        async def text_stream(self):
+            yield "Follow-up answer"
 
-            async def __aexit__(self, *args):
-                pass
+        async def get_final_message(self):
+            return SimpleNamespace(stop_reason="end_turn")
 
-            @property
-            def text_stream(self):
-                async def chunks():
-                    if self.block.type == "text":
-                        yield self.block.text
+    class Client:
+        messages = SimpleNamespace(stream=Mock(return_value=Stream()))
 
-                return chunks()
+        async def __aenter__(self):
+            return self
 
-            async def get_final_message(self):
-                return SimpleNamespace(
-                    content=[self.block], stop_reason="tool_use" if self.block is tool else "end_turn"
-                )
+        async def __aexit__(self, *args):
+            pass
 
-        def stream(**kwargs):
-            requests.append(kwargs)
-            return Stream(tool if len(requests) == 1 else text)
+    monkeypatch.setattr(anthropic, "AsyncAnthropic", lambda **kwargs: Client())
+    session = SimpleNamespace(history=[
+        {"role": "user", "content": "Earlier question"},
+        {"role": "assistant", "content": [{"type": "text", "text": "Earlier answer"}, {"type": "tool_use"}]},
+        {"role": "user", "content": [{"type": "tool_result", "content": "Earlier result"}]},
+        {"role": "user", "content": "Follow up"},
+    ])
+    config = SimpleNamespace(
+        provider="anthropic", model_name="model", api_url="https://example.test", extra_config={},
+        get_api_key=lambda: "test-key",
+    )
+    emit = AsyncMock()
 
-        class Client:
-            messages = SimpleNamespace(stream=stream)
+    asyncio.run(providers.api_turn(session, config, emit))
 
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                pass
-
-        monkeypatch.setattr(anthropic, "AsyncAnthropic", lambda **kwargs: Client())
-        tools = SimpleNamespace(tools=[], call=AsyncMock(return_value=("ESP32", False)))
-        session = SimpleNamespace(history=[{"role": "user", "content": "List devices"}])
-        config = SimpleNamespace(
-            provider="anthropic",
-            model_name="model",
-            api_url="https://example.test",
-            extra_config={},
-            get_api_key=lambda: "test-key",
-        )
-
-        await providers.api_turn(session, config, tools, AsyncMock())
-
-        assert session.history[2] == {
-            "role": "user",
-            "content": [{"type": "tool_result", "tool_use_id": "call-1", "content": "ESP32", "is_error": False}],
-        }
-        assert len(requests) == 2
-
-    asyncio.run(scenario())
-
-
-def test_api_tool_loop_has_a_hard_round_limit(monkeypatch):
-    import openai
-
-    async def scenario():
-        async def chunks():
-            yield SimpleNamespace(
-                choices=[
-                    SimpleNamespace(
-                        finish_reason="tool_calls",
-                        delta=SimpleNamespace(
-                            content=None,
-                            tool_calls=[
-                                SimpleNamespace(
-                                    index=0, id="call", function=SimpleNamespace(name="list_devices", arguments="{}")
-                                )
-                            ],
-                        ),
-                    )
-                ]
-            )
-
-        completion = AsyncMock(side_effect=lambda **kwargs: chunks())
-
-        class Client:
-            chat = SimpleNamespace(completions=SimpleNamespace(create=completion))
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                pass
-
-        monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kwargs: Client())
-        tools = SimpleNamespace(tools=[], call=AsyncMock(return_value=("ESP32", False)))
-        config = SimpleNamespace(
-            provider="openai",
-            model_name="model",
-            api_url="https://example.test/v1",
-            extra_config={},
-            get_api_key=lambda: "test-key",
-        )
-
-        with pytest.raises(ValueError, match="8 model/tool rounds"):
-            await providers.api_turn(SimpleNamespace(history=[]), config, tools, AsyncMock())
-
-        assert completion.await_count == tools.call.await_count == 8
-
-    asyncio.run(scenario())
+    request = Client.messages.stream.call_args.kwargs
+    assert "tools" not in request
+    assert request["messages"] == [
+        {"role": "user", "content": "Earlier question"},
+        {"role": "assistant", "content": "Earlier answer"},
+        {"role": "user", "content": "Follow up"},
+    ]
+    assert session.history[-1] == {"role": "assistant", "content": "Follow-up answer"}
+    emit.assert_awaited_once_with("text.delta", {"text": "Follow-up answer"})
 
 
 def test_cancelling_a_queued_turn_releases_the_session(monkeypatch):

@@ -18,7 +18,7 @@ def agent_error(details):
         for word in ("login", "log in", "sign in", "unauthorized", "authentication", "oauth")
     ):
         return "needs_login: Sign in using the agent's CLI on the runtime host, then start a new chat."
-    return "Agent failed. Check its model access and MCP connection, then start a new chat."
+    return "Agent failed. Check its model access, then start a new chat."
 
 
 def version_tuple(text):
@@ -82,7 +82,7 @@ async def discover(manual=None):
     return results
 
 
-def prepare(engine, folder, mcp_url, native_id):
+def prepare(engine, folder, native_id):
     """Only credentials are reused. User/project hooks and MCP configs are not."""
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     env = os.environ.copy()
@@ -91,7 +91,7 @@ def prepare(engine, folder, mcp_url, native_id):
             env.pop(key)
     if engine == "claude":
         config = folder / "mcp.json"
-        config.write_text(json.dumps({"mcpServers": {"iotsploit": {"type": "http", "url": mcp_url}}}))
+        config.write_text(json.dumps({"mcpServers": {}}))
         args = [
             "--bare",
             "--restricted",
@@ -104,8 +104,6 @@ def prepare(engine, folder, mcp_url, native_id):
             "--include-partial-messages",
             "--tools",
             "",
-            "--allowedTools",
-            "mcp__iotsploit__*",
             "--strict-mcp-config",
             "--mcp-config",
             str(config),
@@ -130,14 +128,7 @@ def prepare(engine, folder, mcp_url, native_id):
             shutil.copyfile(auth, destination)
             destination.chmod(0o600)
         config = folder / "opencode.json"
-        config.write_text(
-            json.dumps(
-                {
-                    "permission": {"*": "deny", "iotsploit_*": "allow"},
-                    "mcp": {"iotsploit": {"type": "remote", "url": mcp_url, "oauth": False}},
-                }
-            )
-        )
+        config.write_text(json.dumps({"permission": {"*": "deny"}, "mcp": {}}))
         env["OPENCODE_CONFIG"] = str(config)
         return ["run", "--format", "json", *(["--session", native_id] if native_id else [])], env
     home = folder / "codex"
@@ -153,18 +144,17 @@ def prepare(engine, folder, mcp_url, native_id):
         "[features]\nshell_tool = false\nunified_exec = false\napps = false\nplugins = false\n"
         "multi_agent = false\ncode_mode = false\nbrowser_use = false\ncomputer_use = false\n"
         "image_generation = false\n"
-        "[mcp_servers.iotsploit]\nurl = " + json.dumps(mcp_url) + "\n"
     )
     env["CODEX_HOME"] = str(home)
     return ["app-server", "--strict-config"], env
 
 
-async def cli_turn(session, prompt, url, emit):
+async def cli_turn(session, prompt, emit):
     root = Path(
         os.getenv("IOTSPLOIT_ASSISTANT_STATE_DIR", str(Path.home() / ".local" / "state" / "iotsploit" / "assistant"))
     )
     folder = root / str(session.id)
-    args, env = prepare(session.engine, folder, url, session.native_session_id)
+    args, env = prepare(session.engine, folder, session.native_session_id)
     process = await asyncio.create_subprocess_exec(
         session.binary_path,
         *args,
@@ -207,38 +197,8 @@ async def cli_turn(session, prompt, url, emit):
                     delta = event.get("event", {}).get("delta", {})
                     if delta.get("type") == "text_delta":
                         await emit("text.delta", {"text": delta["text"]})
-                elif kind == "assistant":
-                    for block in event.get("message", {}).get("content", []):
-                        if block.get("type") == "tool_use":
-                            await emit(
-                                "tool.start",
-                                {"name": block["name"], "arguments": block["input"], "call_id": block["id"]},
-                            )
-                elif kind == "user":
-                    for block in event.get("message", {}).get("content", []):
-                        if isinstance(block, dict) and block.get("type") == "tool_result":
-                            await emit(
-                                "tool.error" if block.get("is_error") else "tool.result",
-                                {
-                                    "name": "IoTSploit",
-                                    "output": str(block.get("content", "")),
-                                    "call_id": block["tool_use_id"],
-                                },
-                            )
                 elif kind == "text":
                     await emit("text.delta", {"text": event.get("part", {}).get("text", "")})
-                elif kind == "tool_use":
-                    part = event.get("part", {})
-                    state = part.get("state", {})
-                    await emit(
-                        "tool.error" if state.get("status") == "error" else "tool.result",
-                        {
-                            "name": part.get("tool", "IoTSploit"),
-                            "output": str(state.get("error") or state.get("output", "")),
-                            "arguments": state.get("input", {}),
-                            "call_id": part.get("callID", ""),
-                        },
-                    )
                 elif kind == "result":
                     if event.get("is_error"):
                         raise ValueError(agent_error(event.get("result", event.get("errors", ""))))
@@ -274,21 +234,6 @@ async def codex_turn(process, session, prompt, emit):
             await emit("text.delta", {"text": params.get("delta", "")})
         elif method == "turn/completed":
             completed_status = params["turn"]["status"]
-        elif method in {"item/started", "item/completed"}:
-            item = params.get("item", {})
-            if item.get("type") == "mcpToolCall":
-                kind = (
-                    "tool.start" if method.endswith("started") else "tool.error" if item.get("error") else "tool.result"
-                )
-                await emit(
-                    kind,
-                    {
-                        "name": item.get("tool", "IoTSploit"),
-                        "arguments": item.get("arguments", {}),
-                        "output": json.dumps(item.get("error") or item.get("result", {})),
-                        "call_id": item.get("id", ""),
-                    },
-                )
 
     async def rpc(method, params):
         nonlocal sequence

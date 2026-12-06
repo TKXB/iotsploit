@@ -7,10 +7,7 @@ import socket
 import uuid
 
 from . import agents, store
-from .providers import McpTools, api_turn
-
-
-QUICK_ACTIONS = {"list_devices", "get_current_target", "list_plugins", "system_health", "scan_devices"}
+from .providers import api_turn, scan_devices
 
 
 class AssistantRuntime:
@@ -22,10 +19,6 @@ class AssistantRuntime:
     @property
     def local_enabled(self):
         return not (Path("/.dockerenv").exists() or os.getenv("IOTSPLOIT_ASSISTANT_LOCAL_AGENTS", "1") == "0")
-
-    @property
-    def read_url(self):
-        return os.getenv("IOTSPLOIT_MCP_READONLY_URL", "http://127.0.0.1:9901/mcp")
 
     async def discover(self, manual=None, *, refresh=False):
         if not self.discovery or refresh:
@@ -69,7 +62,7 @@ class AssistantRuntime:
                     "ollama",
                     "anthropic",
                 }:
-                    raise ValueError("This provider does not support assistant tools yet.")
+                    raise ValueError("This provider does not support Assistant chat yet.")
                 fields["config_id"] = config.id
         return await store.create(client_key, **fields)
 
@@ -93,10 +86,10 @@ class AssistantRuntime:
         if not isinstance(text, str):
             raise ValueError("Message text must be a string")
         prompt = text.strip()
-        if action:
-            if action not in QUICK_ACTIONS:
+        if data["type"] == "quick_action.run":
+            if action != "scan_devices":
                 raise ValueError("Unknown quick action")
-            if action == "scan_devices" and data.get("confirmed") is not True:
+            if data.get("confirmed") is not True:
                 raise ValueError("Confirm device scanning before running it.")
         elif not prompt or len(prompt) > 32000:
             raise ValueError("Enter a message of 1–32000 characters.")
@@ -117,28 +110,20 @@ class AssistantRuntime:
             if session.title == "New conversation":
                 session.title = (action or prompt)[:120]
             if action:
-                url = (
-                    os.getenv("IOTSPLOIT_MCP_URL", "http://127.0.0.1:9900/mcp")
-                    if action == "scan_devices"
-                    else self.read_url
+                url = os.getenv("IOTSPLOIT_MCP_URL", "http://127.0.0.1:9900/mcp")
+                output = await scan_devices(url, emit, turn_id)
+                session.history.append(
+                    {"role": "user", "content": f"Direct IoTSploit action {action} returned:\n{output}"}
                 )
-                async with McpTools(url, inspection=action != "scan_devices") as tools:
-                    output, _ = await tools.call(action, {}, emit, turn_id)
-                    session.history.append(
-                        {"role": "user", "content": f"Direct IoTSploit action {action} returned:\n{output}"}
-                    )
             elif session.mode == "api":
                 session.history.append({"role": "user", "content": prompt})
-                async with McpTools(self.read_url) as tools:
-                    config = await store.config(session.config_id)
-                    session.config_id = config.id
-                    await api_turn(session, config, tools, emit)
-                    await store.record_usage(config.id)
+                config = await store.config(session.config_id)
+                session.config_id = config.id
+                await api_turn(session, config, emit)
+                await store.record_usage(config.id)
             else:
-                async with McpTools(self.read_url):
-                    pass
                 context = "\n".join(m["content"] for m in session.history[-4:])
-                await agents.cli_turn(session, f"{context}\n\n{prompt}" if context else prompt, self.read_url, emit)
+                await agents.cli_turn(session, f"{context}\n\n{prompt}" if context else prompt, emit)
                 session.history = []
 
         try:
@@ -150,15 +135,14 @@ class AssistantRuntime:
             await emit("turn.cancelled", {})
         except Exception as exc:
             await store.save_context(session)
-            message = (
-                str(exc)
-                if isinstance(exc, ValueError)
-                else (
-                    "Turn timed out after 5 minutes."
-                    if isinstance(exc, asyncio.TimeoutError)
-                    else "Execution failed. Check provider sign-in/model access and the MCP connection."
-                )
-            )
+            if isinstance(exc, ValueError):
+                message = str(exc)
+            elif isinstance(exc, asyncio.TimeoutError):
+                message = "Turn timed out after 5 minutes."
+            elif action:
+                message = "Scan failed. Check the MCP connection."
+            else:
+                message = "Execution failed. Check provider sign-in and model access."
             await emit("turn.error", {"message": message})
         finally:
             self.release(session_id, asyncio.current_task())
