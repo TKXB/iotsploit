@@ -108,7 +108,6 @@ cd iotsploit-cli
 - `iotsploit-cli` 的 console script 已配置：
   - `iotsploit = "iotsploit_cli.console:main"`
 - `iotsploit-exploits` 的数据文件已打入包：
-  - `rubber_duck_scripts/*.txt`
   - `hydra_cracker/*.txt`
 
 ---
