@@ -153,8 +153,7 @@ def test_successful_run_completes_the_declared_scope():
 
 
 def test_scan_status_is_not_taken_from_the_plugin_verdict():
-    """ip_scan returns success=False when it *successfully* finds exposed hosts.
-    Deriving scan status from that would record every real finding as a failure."""
+    """A negative assessment verdict can accompany a completed scan."""
     sink = RecordingSink()
     plugin = FakePlugin(result=Result(False, "TCAM AP exposed internal IPs"))
     run_sync(build_manager(plugin, sink), plugin)

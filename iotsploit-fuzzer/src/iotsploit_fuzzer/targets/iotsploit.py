@@ -242,13 +242,6 @@ def parse_nmap_grepable(payload: bytes) -> Any:
     return target(text_input(payload))
 
 
-def parse_hosts(payload: bytes) -> Any:
-    """`exploits.ip_scan.parse_hosts`: operator input, only ValueError."""
-    from iotsploit_exploits.ip_scan.ip_scan import parse_hosts as target
-
-    return target(text_input(payload))
-
-
 def capture_request(payload: bytes) -> Any:
     """`exploits.canbus.live_capture.parse_request`: any JSON, only ValueError."""
     from iotsploit_exploits.canbus.live_capture import parse_request as target
@@ -891,12 +884,6 @@ for _target in (
         adapter=f"{_HERE}:parse_nmap_grepable",
         declared=(),
         seeds=(_NMAP_SEED.encode(), b"", b"Host: 10.0.0.1 ()\tPorts: 22/open/tcp//ssh///\n"),
-    ),
-    ParseTarget(
-        name="exploits.parse_hosts",
-        adapter=f"{_HERE}:parse_hosts",
-        declared=("builtins:ValueError",),
-        seeds=(b"192.168.1.0/24", b"10.0.0.1, 10.0.0.2", b"", b"::1"),
     ),
     ParseTarget(
         name="exploits.capture_request",

@@ -162,10 +162,6 @@ django = "^4.2.14"
 [tool.poetry.group.dev.dependencies]
 pytest = "^7.0.0"
 black = "^23.0.0"
-
-[tool.poetry.group.plugins.dependencies]
-# Local plugin dependencies
-flood_attack = {path = "plugins/exploits/flood_attack", develop = true}
 ```
 
 ### **3. Docker Layer Optimization**

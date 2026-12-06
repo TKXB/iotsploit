@@ -38,7 +38,6 @@ iotsploit-mcp = { path = "iotsploit-mcp", develop = true }
 iotsploit-priv = { path = "iotsploit-priv", develop = true }
 # CLI shell (console + commands)
 iotsploit-cli = { path = "iotsploit-cli", develop = true }
-facedancer = "^3.0.0"
 # AI and MCP dependencies
 openai = "^1.35.0"
 anthropic = "^0.28.0"

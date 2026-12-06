@@ -22,10 +22,8 @@ tests inside the repository's collected test paths.
 
 - `AGENTS.md` — **Delete > Replace > Add.** Unused privileged paths are
   deleted instead of receiving new verbs.
-- `AGENTS.md` — **Solve at the owner.** User-supplied scan ranges are validated
-  by `ip_scan.parse_hosts`; the root daemon independently validates every
-  privileged argument because the application is its caller, not its trust
-  anchor.
+- `AGENTS.md` — **Solve at the owner.** The root daemon independently validates
+  every privileged argument. The application is a caller of the daemon.
 - `AGENTS.md` — MCP and direct Django listeners remain on loopback. Nginx is
   the only published HTTP listener.
 - `docs/architecture.md` — core defines no operating-system implementation.
@@ -103,10 +101,6 @@ Verified against `dev` on 2026-09-02. The baseline gate passes: Ruff clean,
 1. `/upload_file/` accepts Python, `/exploits/discovered/` stores a supplied
    `module_path` enabled, and `/execute_plugin/` hands a `RequiresRoot` plugin
    to `sudo -E <python> -m plugin_sudo_runner`.
-2. `ip_scan` accepts `hosts`, `parse_hosts` only splits it, and
-   `NetAudit_Mgr.ip_detect` interpolates it into a root shell command. For
-   example, `parse_hosts("127.0.0.1; id")` currently returns
-   `["127.0.0.1;", "id"]`.
 
 `sudo -E` is not a boundary: the service account controls Python import paths,
 plugin files, database metadata, and environment variables consumed by the
@@ -122,7 +116,6 @@ root interpreter.
 | `NetAudit_Mgr.modify_route` | Root route mutation; no repository callers | Delete |
 | `NetAudit_Mgr.ip_detect`, `port_detect` | nmap sweep/connect scan | Worker argv; no root daemon |
 | `NetAudit_Mgr` flood methods | ping/macof/hping3 background processes | Worker argv with owned PIDs |
-| `IPScanPlugin._add_routes/_del_routes` | Add/delete routes through gateway | `route-via` daemon verb |
 | `DoIP_Mgr.connect` | Set fixed link-local address and route | `doip-config` daemon verb |
 | `SocketCANDriver` | Configure, raise, cycle, and lower CAN links | `can-up` and `can-link-state` daemon verbs |
 | `PCANDriver` | Configure a PEAK adapter for CAN FD, raise and lower it | `can-fd-up` and `can-link-state` daemon verbs |
@@ -252,10 +245,6 @@ Completed on 2026-09-02 on `security/privileged-execution-boundary`:
 
 ### A3 — Remove shell interpretation
 
-- `ip_scan.parse_hosts` accepts only IPv4 host/CIDR values parseable by
-  `ipaddress.ip_network(..., strict=False)`, rejects more than 256 entries, and
-  rejects any single network larger than 65,536 addresses. These limits retain
-  the existing `/16` scans and reject unbounded `/0` work.
 - Convert nmap, ping, macof, hping3, and temporary host-state commands to argv
   execution. During Phase 0, a host-state command may retain explicit
   `sudo -n` as an argv element; no shared generic privileged runner is created.
@@ -446,7 +435,6 @@ Add `iotsploit-priv/tests` to root `pyproject.toml` `testpaths`. Tests cover:
 - client absent/refused/timeout/protocol-error behavior
 - API middleware for missing, wrong, and correct bearer tokens
 - plugin-loader containment including `..` and symlink escapes
-- `parse_hosts` injection, type, count, IPv4, and network-size boundaries
 - background-process ownership: stopping one manager never signals unrelated
   processes
 - CAN, DoIP, and route owners issuing the exact verb/args and mapping helper

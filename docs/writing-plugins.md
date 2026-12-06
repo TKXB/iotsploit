@@ -135,7 +135,7 @@ and names the production plugin that does the same thing at scale.
 | Parameters, target reading, recording observations | `demo/observations.py` | `nmap_scan`, `uds/probe.py` |
 | `execute_async`, progress, cooperative `stop()` | `demo/async_run.py` | `serial/picocom_serial_reader.py` |
 | Operator prompts, every kind and every failure | `demo/interactive.py` | `uds/probe.py`, `canbus/live_capture.py` |
-| `REQUIRES`, the bounded privileged helper | `demo/privileged.py` | `ip_scan/ip_scan.py` |
+| `REQUIRES`, the bounded privileged helper | `demo/privileged.py` | |
 | Streaming live data to the UI | `demo/stream.py` | `canbus/live_capture.py` |
 
 ## Reading the target
