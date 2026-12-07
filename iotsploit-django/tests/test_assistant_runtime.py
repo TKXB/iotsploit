@@ -89,8 +89,32 @@ def test_discovery_lists_shadowed_binaries_in_version_order(tmp_path, monkeypatc
     assert len({r["path"] for r in codex}) == 2
 
 
-@pytest.mark.parametrize("tools", [[], ["mcp_call"]])
-def test_qoder_accepts_only_a_tool_free_session(tmp_path, monkeypatch, tools):
+@pytest.mark.parametrize(
+    "tools,chunks,expected_text,expected_error",
+    [
+        pytest.param([], ["Hello"], "Hello", None, id="normal-text"),
+        pytest.param(
+            ["mcp_call"], ["Hello"], "", "Qoder China did not start with tools and plugins disabled.",
+            id="tools-enabled",
+        ),
+        pytest.param(
+            [], ["I need more context.\n<｜DSML｜ calls>", "Internal call payload"],
+            "I need more context.\n", "Qoder China attempted a tool call. No command was run.",
+            id="tool-marker",
+        ),
+        pytest.param(
+            [], ["I need more context.\n<", "｜DS", "ML｜ call", "s>Internal call payload"],
+            "I need more context.\n", "Qoder China attempted a tool call. No command was run.",
+            id="split-tool-marker",
+        ),
+        pytest.param(
+            [], ["Try `ls -la` when x <", " 3. A literal <", "｜DSML"],
+            "Try `ls -la` when x < 3. A literal <｜DSML", None,
+            id="command-example-and-incomplete-prefix",
+        ),
+    ],
+)
+def test_qoder_runtime_transcript(tmp_path, monkeypatch, tools, chunks, expected_text, expected_error):
     monkeypatch.setenv("IOTSPLOIT_ASSISTANT_STATE_DIR", str(tmp_path / "sessions"))
     monkeypatch.setenv("QODER_CONFIG_DIR", str(tmp_path / "untrusted"))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -100,7 +124,7 @@ def test_qoder_accepts_only_a_tool_free_session(tmp_path, monkeypatch, tools):
     (auth.parent / "settings.json").write_text('{"hooks":{"Stop":[]}}')
     events = [
         {"type": "system", "subtype": "init", "tools": tools, "mcp_servers": [], "plugins": [], "session_id": "qoder-1"},
-        {"type": "stream_event", "event": {"delta": {"type": "text_delta", "text": "Hello"}}},
+        *({"type": "stream_event", "event": {"delta": {"type": "text_delta", "text": text}}} for text in chunks),
         {"type": "result", "is_error": False},
     ]
 
@@ -117,19 +141,30 @@ def test_qoder_accepts_only_a_tool_free_session(tmp_path, monkeypatch, tools):
     )
     spawn = AsyncMock(return_value=process)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    session = SimpleNamespace(id="chat", engine="qoderclicn", binary_path="/bin/qoderclicn", native_session_id="qoder-1")
-    emit = AsyncMock()
+    session = SimpleNamespace(
+        id="chat", mode="local", title="New conversation", history=[],
+        engine="qoderclicn", binary_path="/bin/qoderclicn", native_session_id="qoder-1",
+    )
+    monkeypatch.setattr(store, "has_turn", AsyncMock(return_value=False))
+    monkeypatch.setattr(store, "save_context", AsyncMock())
+    append = AsyncMock()
+    monkeypatch.setattr(store, "append", append)
 
-    if tools:
-        with pytest.raises(ValueError, match="tools and plugins disabled"):
-            asyncio.run(agents.cli_turn(session, "Hi", emit))
-        emit.assert_not_called()
-    else:
-        asyncio.run(agents.cli_turn(session, "Hi", emit))
-        emit.assert_awaited_once_with("text.delta", {"text": "Hello"})
+    async def run():
+        runtime = runtime_module.AssistantRuntime()
+        await runtime.start(session, {"type": "turn.send", "text": "Hi", "turn_id": str(uuid.uuid4())})
+        await runtime.active[session.id]
+
+    asyncio.run(run())
+
+    output = [call.args[2:] for call in append.await_args_list]
+    assert "".join(payload["text"] for kind, payload in output if kind == "text.delta") == expected_text
+    terminal = [(kind, payload) for kind, payload in output if kind.startswith("turn.") and kind != "turn.started"]
+    assert terminal == ([("turn.error", {"message": expected_error})] if expected_error else [("turn.done", {})])
     args, env = spawn.await_args.args, spawn.await_args.kwargs["env"]
     assert args[args.index("--resume") + 1] == "qoder-1"
     assert args[args.index("--disallowed-tools") + 1] == "mcp_call,mcp_get,mcp_list"
+    assert "text-only chat" in args[args.index("--append-system-prompt") + 1]
     assert "QODER_CONFIG_DIR" not in env
     private_profile = Path(env["HOME"]) / ".qoder-cn"
     assert (private_profile / ".auth" / "user").read_text() == "test credential"

@@ -10,6 +10,7 @@ import signal
 
 
 MINIMUM = {"claude": (2, 1, 248), "codex": (0, 160, 0), "opencode": (1, 17, 18), "qoderclicn": (1, 1, 106)}
+QODER_CALL_MARKER = "<｜DSML｜ calls>"
 
 
 def agent_error(details):
@@ -200,6 +201,9 @@ def prepare_qoder(folder, native_id):
         "--mcp-config", str(config),
         "--setting-sources", "",
         "--settings", '{"disableAllHooks":true}',
+        "--append-system-prompt",
+        "This is a text-only chat. If the user asks you to run a command, inspect files, or query an MCP server, "
+        "explain that you cannot do so in this chat. Reply in plain language.",
         "--max-model-request-retries", "0",
     ]
     if native_id:
@@ -248,6 +252,26 @@ async def cli_turn(session, prompt, emit):
             process.stdin.close()
             completed = False
             qoder_ready = False
+            pending_text = ""
+
+            async def emit_text(text):
+                nonlocal pending_text
+                if not qoder:
+                    await emit("text.delta", {"text": text})
+                    return
+
+                visible, marker, _ = (pending_text + text).partition(QODER_CALL_MARKER)
+                pending_text = ""
+                if not marker:
+                    # Retain only a possible opening marker across chunks.
+                    start = visible.rfind("<")
+                    if start != -1 and QODER_CALL_MARKER.startswith(visible[start:]):
+                        visible, pending_text = visible[:start], visible[start:]
+                if visible:
+                    await emit("text.delta", {"text": visible})
+                if marker:
+                    raise ValueError("Qoder China attempted a tool call. No command was run.")
+
             async for line in process.stdout:
                 event = json.loads(line)
                 native = event.get("session_id") or event.get("sessionID")
@@ -261,9 +285,9 @@ async def cli_turn(session, prompt, emit):
                 if kind == "stream_event":
                     delta = event.get("event", {}).get("delta", {})
                     if delta.get("type") == "text_delta":
-                        await emit("text.delta", {"text": delta["text"]})
+                        await emit_text(delta["text"])
                 elif kind == "text":
-                    await emit("text.delta", {"text": event.get("part", {}).get("text", "")})
+                    await emit_text(event.get("part", {}).get("text", ""))
                 elif kind == "result":
                     if event.get("is_error"):
                         details = event.get("result", event.get("errors", event.get("error", "")))
@@ -274,6 +298,8 @@ async def cli_turn(session, prompt, emit):
                 elif kind == "error":
                     raise ValueError(error_message(event.get("error", "")))
             await process.wait()
+            if pending_text:
+                await emit("text.delta", {"text": pending_text})
             if not completed or process.returncode or (qoder and not qoder_ready):
                 error = await stderr
                 raise ValueError(error_message(error))
