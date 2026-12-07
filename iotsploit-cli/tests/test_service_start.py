@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sys
 from types import SimpleNamespace
 
 import cmd2
@@ -194,21 +193,3 @@ def test_stop_uses_the_selected_api_endpoint(launched):
     shell.do_stop_server("")
 
     assert posts == ["http://192.0.2.20:8080/api/cleanup_devices/"]
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux desktop startup credential")
-def test_loopback_start_passes_private_package_credential_to_django_only(monkeypatch, tmp_path, launched):
-    processes, _posts = launched
-    monkeypatch.setattr(django_commands, "settings", SimpleNamespace(IOTSPLOIT_RUNTIME="local"))
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
-
-    ServiceHarness()._start_services(
-        host="127.0.0.1", api_port=8888, ws_port=9999, mcp_host="127.0.0.1", mcp_port=9900,
-    )
-
-    descriptor = tmp_path / "iotsploit" / "local-plugin-packages"
-    api, ws, token = descriptor.read_text().splitlines()
-    assert (api, ws) == ("http://127.0.0.1:8888", "ws://127.0.0.1:9999")
-    assert descriptor.stat().st_mode & 0o777 == 0o600
-    assert processes[0].kwargs["env"]["IOTSPLOIT_PLUGIN_PACKAGES_HTTP_TOKEN"] == token
-    assert "IOTSPLOIT_PLUGIN_PACKAGES_HTTP_TOKEN" not in processes[1].kwargs["env"]

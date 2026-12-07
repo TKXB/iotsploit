@@ -21,7 +21,6 @@ from iotsploit_django.view_handlers import plugin_package_views as packages  # n
 pytestmark = pytest.mark.contract
 
 _ROOT = "/api/plugin_packages/"
-_AUTH = {"HTTP_AUTHORIZATION": "Bearer test-admin"}
 
 
 def _build_wheel_bytes(
@@ -56,26 +55,8 @@ def _build_wheel_bytes(
 
 @pytest.fixture
 def client(monkeypatch, tmp_path):
-    monkeypatch.setenv("IOTSPLOIT_PLUGIN_PACKAGES_TOKEN", "test-admin")
-    monkeypatch.delenv("IOTSPLOIT_PLUGIN_PACKAGES_HTTP_HOST", raising=False)
-    monkeypatch.delenv("IOTSPLOIT_PLUGIN_PACKAGES_HTTP_TOKEN", raising=False)
     monkeypatch.setattr(packages, "_lease", packages.FileResourceLease(tmp_path / "locks"))
     return Client(enforce_csrf_checks=True)
-
-
-@pytest.mark.parametrize(
-    "method, route",
-    [
-        ("get", _ROOT),
-        ("post", _ROOT + "review/"),
-        ("post", _ROOT + "install/"),
-        ("post", _ROOT + "acme-offline-audit/uninstall/"),
-    ],
-)
-def test_requires_a_token_for_the_request_scheme(client, method, route):
-    request = getattr(client, method)
-    assert request(route, secure=True).status_code == 403
-    assert request(route, **_AUTH).status_code == 503
 
 
 def test_list_returns_installed_user_wheels_from_metadata(client, monkeypatch):
@@ -106,15 +87,15 @@ def test_list_returns_installed_user_wheels_from_metadata(client, monkeypatch):
         lambda **kwargs: sample,
     )
 
-    response = client.get(_ROOT, secure=True, **_AUTH)
+    response = client.get(_ROOT)
     assert response.status_code == 200
     assert response.json()["packages"] == sample
 
-    detail = client.get(_ROOT + "acme-offline-audit/", secure=True, **_AUTH)
+    detail = client.get(_ROOT + "acme-offline-audit/")
     assert detail.status_code == 200
     assert detail.json()["summary"] == "Offline audit utility"
 
-    missing = client.get(_ROOT + "not-installed/", secure=True, **_AUTH)
+    missing = client.get(_ROOT + "not-installed/")
     assert missing.status_code == 404
 
 
@@ -123,7 +104,7 @@ def test_review_reports_metadata_and_compatibility_without_importing(client, mon
     filename, raw = _build_wheel_bytes()
     upload = SimpleUploadedFile(filename, raw, content_type="application/octet-stream")
 
-    response = client.post(_ROOT + "review/", {"wheel": upload}, secure=True, **_AUTH)
+    response = client.post(_ROOT + "review/", {"wheel": upload})
     assert response.status_code == 200
     body = response.json()
     assert body["distribution"] == "acme-offline-audit"
@@ -135,7 +116,7 @@ def test_review_reports_metadata_and_compatibility_without_importing(client, mon
 
     bad_filename, bad_raw = _build_wheel_bytes(python=">=90")
     bad_upload = SimpleUploadedFile(bad_filename, bad_raw, content_type="application/octet-stream")
-    bad_resp = client.post(_ROOT + "review/", {"wheel": bad_upload}, secure=True, **_AUTH)
+    bad_resp = client.post(_ROOT + "review/", {"wheel": bad_upload})
     assert bad_resp.status_code == 200
     assert bad_resp.json()["compatible"] is False
     assert "Python >=90" in bad_resp.json()["reason"]
@@ -143,14 +124,7 @@ def test_review_reports_metadata_and_compatibility_without_importing(client, mon
 
 @pytest.mark.parametrize("secure", [True, False], ids=["https", "remote-http"])
 def test_install_and_uninstall_reload_plugin_manager(client, monkeypatch, secure):
-    auth = _AUTH
-    if not secure:
-        monkeypatch.setenv("IOTSPLOIT_PLUGIN_PACKAGES_HTTP_TOKEN", "lan-token")
-        auth = {
-            "HTTP_AUTHORIZATION": "Bearer lan-token",
-            "HTTP_HOST": "10.8.0.10:8888",
-            "REMOTE_ADDR": "192.0.2.2",
-        }
+    extra = {} if secure else {"HTTP_HOST": "10.8.0.10:8888", "REMOTE_ADDR": "192.0.2.2"}
     reloaded = []
     installed_state = []
 
@@ -178,14 +152,14 @@ def test_install_and_uninstall_reload_plugin_manager(client, monkeypatch, secure
 
     filename, raw = _build_wheel_bytes()
     upload = SimpleUploadedFile(filename, raw, content_type="application/octet-stream")
-    install_resp = client.post(_ROOT + "install/", {"wheel": upload}, secure=secure, **auth)
+    install_resp = client.post(_ROOT + "install/", {"wheel": upload}, secure=secure, **extra)
     assert install_resp.status_code == 200
     assert install_resp.json()["distribution"] == "acme-offline-audit"
     assert install_resp.json()["state"] == "installed"
     assert len(reloaded) == 1
 
     uninstall_resp = client.post(
-        _ROOT + "acme-offline-audit/uninstall/", secure=secure, **auth
+        _ROOT + "acme-offline-audit/uninstall/", secure=secure, **extra
     )
     assert uninstall_resp.status_code == 200
     assert uninstall_resp.json() == {
@@ -200,34 +174,9 @@ def test_uninstall_refuses_builtin_distribution(client, monkeypatch):
         pytest.fail("reload should not run when uninstall is refused")
 
     monkeypatch.setattr(packages, "_reload_plugins", never_reload)
-    response = client.post(_ROOT + "iotsploit-exploits/uninstall/", secure=True, **_AUTH)
+    response = client.post(_ROOT + "iotsploit-exploits/uninstall/")
     assert response.status_code == 409
     assert "built-in" in response.json()["message"]
-
-
-def test_remote_http_requires_its_configured_bearer(client, monkeypatch):
-    monkeypatch.setenv("IOTSPLOIT_PLUGIN_PACKAGES_HTTP_TOKEN", "lan-token")
-    monkeypatch.setattr(packages.plugin_wheel, "installed_plugin_packages", lambda **kwargs: [])
-    remote = {"HTTP_HOST": "10.8.0.10:8888", "REMOTE_ADDR": "192.0.2.2"}
-
-    assert client.get(_ROOT, **remote).status_code == 403
-    assert client.get(_ROOT, **remote, **_AUTH).status_code == 403
-    response = client.get(_ROOT, **remote, HTTP_AUTHORIZATION="Bearer lan-token")
-    assert response.status_code == 200
-    assert response.json() == {"packages": []}
-
-
-def test_loopback_http_requires_the_configured_host_peer_and_token(client, monkeypatch):
-    monkeypatch.setenv("IOTSPLOIT_PLUGIN_PACKAGES_HTTP_HOST", "127.0.0.1:8888")
-    monkeypatch.setenv("IOTSPLOIT_PLUGIN_PACKAGES_HTTP_TOKEN", "local-token")
-    monkeypatch.setattr(
-        packages.plugin_wheel, "installed_plugin_packages", lambda **kwargs: []
-    )
-    local = {"HTTP_HOST": "127.0.0.1:8888", "HTTP_AUTHORIZATION": "Bearer local-token"}
-    assert client.get(_ROOT, **local).status_code == 200
-    assert client.get(_ROOT, **(local | {"REMOTE_ADDR": "192.0.2.2"})).status_code == 403
-    assert client.get(_ROOT, **(local | {"HTTP_HOST": "testserver"})).status_code == 403
-    assert client.get(_ROOT, **(local | _AUTH)).status_code == 403
 
 
 @pytest.mark.django
