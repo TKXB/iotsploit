@@ -36,9 +36,8 @@ def _access_error(request):
         token = os.environ.get("IOTSPLOIT_PLUGIN_PACKAGES_TOKEN")
     else:
         expected_host = os.environ.get("IOTSPLOIT_PLUGIN_PACKAGES_HTTP_HOST")
-        if (
-            not expected_host
-            or request.META.get("REMOTE_ADDR") != "127.0.0.1"
+        if expected_host and (
+            request.META.get("REMOTE_ADDR") != "127.0.0.1"
             or request.META.get("HTTP_HOST") != expected_host
         ):
             return _error("HTTP package management requires the local CLI backend.", 403)
