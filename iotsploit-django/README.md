@@ -46,22 +46,29 @@ service account.
 
 ### Separate hosts
 
-Set `IOTSPLOIT_PLUGIN_PACKAGES_TOKEN` to a high-entropy administrator token on
-the Django host. The service's Python environment must be writable by the
-service account. The API inspects wheel metadata without importing code,
-validates `iotsploit.*` plugin entry points (for example
+The service's Python environment must be writable by the service account.
+The API inspects wheel metadata without importing code, validates `iotsploit.*` plugin entry points (for example
 `iotsploit.exploit_plugins`, `iotsploit.custom`, or `iotsploit.demo`), and
 checks Python, IoTSploit Core, and dependency versions before installing with
 `pip install --no-deps`. Installation and removal affect the Django service's
 Python environment and reload the plugin catalog.
 
-Serve Django over HTTPS. If a reverse proxy terminates TLS, set
+For HTTPS, set a high-entropy `IOTSPLOIT_PLUGIN_PACKAGES_TOKEN` in the Django
+service environment. If a reverse proxy terminates TLS, set
 `IOTSPLOIT_TRUST_PROXY_HTTPS=1` only when the proxy is the sole route to Django
 and strips incoming `X-Forwarded-Proto` headers before setting its own.
 
-Launch Flutter desktop with the same `IOTSPLOIT_PLUGIN_PACKAGES_TOKEN` and set
-`IOTSPLOIT_PLUGIN_PACKAGES_URL` to the exact HTTPS backend URL from Server
-Connection. The package manager sends the credential only to that backend.
+For remote HTTP, set a separate high-entropy `IOTSPLOIT_PLUGIN_PACKAGES_HTTP_TOKEN`
+before starting the backend and leave `IOTSPLOIT_PLUGIN_PACKAGES_HTTP_HOST` unset.
+Start the service with `--host 0.0.0.0` to listen on all interfaces, or use
+`--host <LAN-IP>` for a specific interface. Use the
+reachable address in the GUI, for example `http://10.8.0.10:8888`. HTTP sends
+the token unencrypted. The local CLI launcher manages its own loopback token.
+
+Launch Flutter desktop with `IOTSPLOIT_PLUGIN_PACKAGES_TOKEN` set to the token
+for the selected transport. Set `IOTSPLOIT_PLUGIN_PACKAGES_URL` to the exact
+API Base URL from Server Connection. The package manager sends the credential
+only to that backend.
 The Plugins page's **Manage packages** dialog shows the backend and identifies
 the package, version, and compatibility before applying a change.
 

@@ -57,6 +57,8 @@ def _build_wheel_bytes(
 @pytest.fixture
 def client(monkeypatch, tmp_path):
     monkeypatch.setenv("IOTSPLOIT_PLUGIN_PACKAGES_TOKEN", "test-admin")
+    monkeypatch.delenv("IOTSPLOIT_PLUGIN_PACKAGES_HTTP_HOST", raising=False)
+    monkeypatch.delenv("IOTSPLOIT_PLUGIN_PACKAGES_HTTP_TOKEN", raising=False)
     monkeypatch.setattr(packages, "_lease", packages.FileResourceLease(tmp_path / "locks"))
     return Client(enforce_csrf_checks=True)
 
@@ -70,10 +72,10 @@ def client(monkeypatch, tmp_path):
         ("post", _ROOT + "acme-offline-audit/uninstall/"),
     ],
 )
-def test_requires_https_and_bearer(client, method, route):
+def test_requires_a_token_for_the_request_scheme(client, method, route):
     request = getattr(client, method)
     assert request(route, secure=True).status_code == 403
-    assert request(route, **_AUTH).status_code == 403
+    assert request(route, **_AUTH).status_code == 503
 
 
 def test_list_returns_installed_user_wheels_from_metadata(client, monkeypatch):
@@ -139,7 +141,16 @@ def test_review_reports_metadata_and_compatibility_without_importing(client, mon
     assert "Python >=90" in bad_resp.json()["reason"]
 
 
-def test_install_and_uninstall_reload_plugin_manager(client, monkeypatch):
+@pytest.mark.parametrize("secure", [True, False], ids=["https", "remote-http"])
+def test_install_and_uninstall_reload_plugin_manager(client, monkeypatch, secure):
+    auth = _AUTH
+    if not secure:
+        monkeypatch.setenv("IOTSPLOIT_PLUGIN_PACKAGES_HTTP_TOKEN", "lan-token")
+        auth = {
+            "HTTP_AUTHORIZATION": "Bearer lan-token",
+            "HTTP_HOST": "10.8.0.10:8888",
+            "REMOTE_ADDR": "192.0.2.2",
+        }
     reloaded = []
     installed_state = []
 
@@ -167,14 +178,14 @@ def test_install_and_uninstall_reload_plugin_manager(client, monkeypatch):
 
     filename, raw = _build_wheel_bytes()
     upload = SimpleUploadedFile(filename, raw, content_type="application/octet-stream")
-    install_resp = client.post(_ROOT + "install/", {"wheel": upload}, secure=True, **_AUTH)
+    install_resp = client.post(_ROOT + "install/", {"wheel": upload}, secure=secure, **auth)
     assert install_resp.status_code == 200
     assert install_resp.json()["distribution"] == "acme-offline-audit"
     assert install_resp.json()["state"] == "installed"
     assert len(reloaded) == 1
 
     uninstall_resp = client.post(
-        _ROOT + "acme-offline-audit/uninstall/", secure=True, **_AUTH
+        _ROOT + "acme-offline-audit/uninstall/", secure=secure, **auth
     )
     assert uninstall_resp.status_code == 200
     assert uninstall_resp.json() == {
@@ -192,6 +203,18 @@ def test_uninstall_refuses_builtin_distribution(client, monkeypatch):
     response = client.post(_ROOT + "iotsploit-exploits/uninstall/", secure=True, **_AUTH)
     assert response.status_code == 409
     assert "built-in" in response.json()["message"]
+
+
+def test_remote_http_requires_its_configured_bearer(client, monkeypatch):
+    monkeypatch.setenv("IOTSPLOIT_PLUGIN_PACKAGES_HTTP_TOKEN", "lan-token")
+    monkeypatch.setattr(packages.plugin_wheel, "installed_plugin_packages", lambda **kwargs: [])
+    remote = {"HTTP_HOST": "10.8.0.10:8888", "REMOTE_ADDR": "192.0.2.2"}
+
+    assert client.get(_ROOT, **remote).status_code == 403
+    assert client.get(_ROOT, **remote, **_AUTH).status_code == 403
+    response = client.get(_ROOT, **remote, HTTP_AUTHORIZATION="Bearer lan-token")
+    assert response.status_code == 200
+    assert response.json() == {"packages": []}
 
 
 def test_loopback_http_requires_the_configured_host_peer_and_token(client, monkeypatch):
