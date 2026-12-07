@@ -7,6 +7,7 @@ from channels.generic.websocket import AsyncJsonWebsocketConsumer
 from django.core.exceptions import ObjectDoesNotExist
 
 from iotsploit_django.agent_runtime import store
+from iotsploit_django.agent_runtime.agents import MINIMUM
 from iotsploit_django.agent_runtime.runtime import runtime
 
 
@@ -78,7 +79,8 @@ class AIAssistantConsumer(AsyncJsonWebsocketConsumer):
                 manual = data.get("manual")
                 if manual is not None and (
                     not isinstance(manual, dict)
-                    or manual.get("engine") not in {"claude", "codex", "opencode"}
+                    or not isinstance(manual.get("engine"), str)
+                    or manual["engine"] not in MINIMUM
                     or not isinstance(manual.get("path"), str)
                 ):
                     raise ValueError("Specify an agent engine and executable path")

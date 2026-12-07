@@ -9,7 +9,7 @@ import shutil
 import signal
 
 
-MINIMUM = {"claude": (2, 1, 248), "codex": (0, 160, 0), "opencode": (1, 17, 18)}
+MINIMUM = {"claude": (2, 1, 248), "codex": (0, 160, 0), "opencode": (1, 17, 18), "qoderclicn": (1, 1, 106)}
 
 
 def agent_error(details):
@@ -19,6 +19,15 @@ def agent_error(details):
     ):
         return "needs_login: Sign in using the agent's CLI on the runtime host, then start a new chat."
     return "Agent failed. Check its model access, then start a new chat."
+
+
+def qoder_error(details):
+    text = str(details).lower()
+    if any(word in text for word in ("quota", "rate limit", "usage limit", "credits", "429", "额度")):
+        return "Qoder China reached its usage limit. Check your Qoder plan or try again later."
+    if agent_error(text).startswith("needs_login:") or "登录" in text:
+        return "needs_login: Run qoderclicn login on the runtime host, then start a new chat."
+    return "Qoder China failed. Check that the CLI can reply on the runtime host."
 
 
 def version_tuple(text):
@@ -85,6 +94,8 @@ async def discover(manual=None):
 def prepare(engine, folder, native_id):
     """Only credentials are reused. User/project hooks and MCP configs are not."""
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if engine == "qoderclicn":
+        return prepare_qoder(folder, native_id)
     env = os.environ.copy()
     for key in list(env):
         if key.startswith(("CODEX_", "CLAUDE_", "OPENCODE_")):
@@ -149,6 +160,53 @@ def prepare(engine, folder, native_id):
     return ["app-server", "--strict-config"], env
 
 
+def prepare_qoder(folder, native_id):
+    home = folder / "qoder"
+    profile = home / ".qoder-cn"
+    auth = profile / ".auth"
+    auth.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for name in ("user", "machine_id"):
+        source = Path.home() / ".qoder-cn" / ".auth" / name
+        destination = auth / name
+        if source.is_file() and not destination.exists():
+            shutil.copyfile(source, destination)
+            destination.chmod(0o600)
+    if not (auth / "user").is_file():
+        raise ValueError(qoder_error("sign in"))
+
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key in ("PATH", "LANG", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE")
+        or key.startswith("LC_")
+        or key.lower() in ("http_proxy", "https_proxy", "no_proxy", "all_proxy")
+    }
+    env.update(HOME=str(home), USERPROFILE=str(home))
+    for kind in ("CONFIG", "DATA", "STATE", "CACHE"):
+        env[f"XDG_{kind}_HOME"] = str(home / kind.lower())
+
+    config = folder / "mcp.json"
+    config.write_text(json.dumps({"mcpServers": {}}))
+    args = [
+        "--config-dir", str(profile),
+        "--print",
+        "--input-format", "stream-json",
+        "--output-format", "stream-json",
+        "--include-partial-messages",
+        "--tools", "",
+        "--disallowed-tools", "mcp_call,mcp_get,mcp_list",
+        "--permission-mode", "dont_ask",
+        "--strict-mcp-config",
+        "--mcp-config", str(config),
+        "--setting-sources", "",
+        "--settings", '{"disableAllHooks":true}',
+        "--max-model-request-retries", "0",
+    ]
+    if native_id:
+        args += ["--resume", native_id]
+    return args, env
+
+
 async def cli_turn(session, prompt, emit):
     root = Path(
         os.getenv("IOTSPLOIT_ASSISTANT_STATE_DIR", str(Path.home() / ".local" / "state" / "iotsploit" / "assistant"))
@@ -179,7 +237,9 @@ async def cli_turn(session, prompt, emit):
         if session.engine == "codex":
             await codex_turn(process, session, prompt, emit)
         else:
-            if session.engine == "claude":
+            qoder = session.engine == "qoderclicn"
+            error_message = qoder_error if qoder else agent_error
+            if session.engine in {"claude", "qoderclicn"}:
                 message = json.dumps({"type": "user", "message": {"role": "user", "content": prompt}})
                 process.stdin.write((message + "\n").encode())
             else:
@@ -187,12 +247,17 @@ async def cli_turn(session, prompt, emit):
             await process.stdin.drain()
             process.stdin.close()
             completed = False
+            qoder_ready = False
             async for line in process.stdout:
                 event = json.loads(line)
                 native = event.get("session_id") or event.get("sessionID")
                 if native:
                     session.native_session_id = native
                 kind = event.get("type")
+                if qoder and kind == "system" and event.get("subtype") == "init":
+                    if any(event.get(key) != [] for key in ("tools", "mcp_servers", "plugins")):
+                        raise ValueError("Qoder China did not start with tools and plugins disabled.")
+                    qoder_ready = True
                 if kind == "stream_event":
                     delta = event.get("event", {}).get("delta", {})
                     if delta.get("type") == "text_delta":
@@ -201,16 +266,17 @@ async def cli_turn(session, prompt, emit):
                     await emit("text.delta", {"text": event.get("part", {}).get("text", "")})
                 elif kind == "result":
                     if event.get("is_error"):
-                        raise ValueError(agent_error(event.get("result", event.get("errors", ""))))
+                        details = event.get("result", event.get("errors", event.get("error", "")))
+                        raise ValueError(error_message(details))
                     completed = True
                 elif kind == "step_finish":
                     completed = event.get("part", {}).get("reason") == "stop"
                 elif kind == "error":
-                    raise ValueError(agent_error(event.get("error", "")))
+                    raise ValueError(error_message(event.get("error", "")))
             await process.wait()
-            if not completed or process.returncode:
+            if not completed or process.returncode or (qoder and not qoder_ready):
                 error = await stderr
-                raise ValueError(agent_error(error))
+                raise ValueError(error_message(error))
     finally:
         await terminate(process)
         await stderr
