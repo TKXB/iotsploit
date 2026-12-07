@@ -89,6 +89,53 @@ def test_discovery_lists_shadowed_binaries_in_version_order(tmp_path, monkeypatc
     assert len({r["path"] for r in codex}) == 2
 
 
+@pytest.mark.parametrize("tools", [[], ["mcp_call"]])
+def test_qoder_accepts_only_a_tool_free_session(tmp_path, monkeypatch, tools):
+    monkeypatch.setenv("IOTSPLOIT_ASSISTANT_STATE_DIR", str(tmp_path / "sessions"))
+    monkeypatch.setenv("QODER_CONFIG_DIR", str(tmp_path / "untrusted"))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    auth = tmp_path / ".qoder-cn" / ".auth"
+    auth.mkdir(parents=True)
+    (auth / "user").write_text("test credential")
+    (auth.parent / "settings.json").write_text('{"hooks":{"Stop":[]}}')
+    events = [
+        {"type": "system", "subtype": "init", "tools": tools, "mcp_servers": [], "plugins": [], "session_id": "qoder-1"},
+        {"type": "stream_event", "event": {"delta": {"type": "text_delta", "text": "Hello"}}},
+        {"type": "result", "is_error": False},
+    ]
+
+    async def stream():
+        for event in events:
+            yield json.dumps(event).encode()
+
+    process = SimpleNamespace(
+        stdin=Mock(drain=AsyncMock()),
+        stdout=stream(),
+        stderr=SimpleNamespace(read=AsyncMock(return_value=b"")),
+        wait=AsyncMock(),
+        returncode=0,
+    )
+    spawn = AsyncMock(return_value=process)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    session = SimpleNamespace(id="chat", engine="qoderclicn", binary_path="/bin/qoderclicn", native_session_id="qoder-1")
+    emit = AsyncMock()
+
+    if tools:
+        with pytest.raises(ValueError, match="tools and plugins disabled"):
+            asyncio.run(agents.cli_turn(session, "Hi", emit))
+        emit.assert_not_called()
+    else:
+        asyncio.run(agents.cli_turn(session, "Hi", emit))
+        emit.assert_awaited_once_with("text.delta", {"text": "Hello"})
+    args, env = spawn.await_args.args, spawn.await_args.kwargs["env"]
+    assert args[args.index("--resume") + 1] == "qoder-1"
+    assert args[args.index("--disallowed-tools") + 1] == "mcp_call,mcp_get,mcp_list"
+    assert "QODER_CONFIG_DIR" not in env
+    private_profile = Path(env["HOME"]) / ".qoder-cn"
+    assert (private_profile / ".auth" / "user").read_text() == "test credential"
+    assert not (private_profile / "settings.json").exists()
+
+
 @pytest.mark.parametrize("finish_reason", ["stop", "length", None])
 def test_openai_streams_text_without_mcp(monkeypatch, finish_reason):
     import openai
