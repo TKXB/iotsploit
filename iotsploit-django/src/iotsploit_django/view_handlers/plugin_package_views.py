@@ -1,4 +1,4 @@
-"""Authenticated management of user-authored IoTSploit plugin wheels."""
+"""Management of user-authored IoTSploit plugin wheels."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import logging
 import os
 import sys
 from hashlib import sha256
-from hmac import compare_digest
 from pathlib import Path
 from subprocess import SubprocessError
 from tempfile import TemporaryDirectory
@@ -29,25 +28,6 @@ _resource = "plugin-packages-" + sha256(os.fsencode(sys.prefix)).hexdigest()
 
 def _error(message: str, status: int) -> JsonResponse:
     return JsonResponse({"message": message}, status=status)
-
-
-def _access_error(request):
-    if request.is_secure():
-        token = os.environ.get("IOTSPLOIT_PLUGIN_PACKAGES_TOKEN")
-    else:
-        expected_host = os.environ.get("IOTSPLOIT_PLUGIN_PACKAGES_HTTP_HOST")
-        if expected_host and (
-            request.META.get("REMOTE_ADDR") != "127.0.0.1"
-            or request.META.get("HTTP_HOST") != expected_host
-        ):
-            return _error("HTTP package management requires the local CLI backend.", 403)
-        token = os.environ.get("IOTSPLOIT_PLUGIN_PACKAGES_HTTP_TOKEN")
-    if not token:
-        return _error("Package management is disabled on this backend.", 503)
-    supplied = request.headers.get("Authorization", "").encode("utf-8")
-    if not compare_digest(supplied, f"Bearer {token}".encode("utf-8")):
-        return _error("Package management requires administrator access on this backend.", 403)
-    return None
 
 
 def _plugin_name_map() -> dict[str, str]:
@@ -105,16 +85,12 @@ def _read_uploaded_wheel(request) -> tuple[str, bytes]:
 
 @require_GET
 def list_packages(request):
-    if (denied := _access_error(request)) is not None:
-        return denied
     packages = plugin_wheel.installed_plugin_packages(plugin_name_map=_plugin_name_map())
     return JsonResponse({"packages": packages})
 
 
 @require_GET
 def package_detail(request, package_id: str):
-    if (denied := _access_error(request)) is not None:
-        return denied
     try:
         canonical = canonicalize_name(package_id, validate=True)
     except Exception:
@@ -125,11 +101,9 @@ def package_detail(request, package_id: str):
     return _error("Plugin package is not installed.", 404)
 
 
-@csrf_exempt  # Authenticated exclusively via explicit bearer token header.
+@csrf_exempt
 @require_POST
 def review_wheel(request):
-    if (denied := _access_error(request)) is not None:
-        return denied
     try:
         filename, contents = _read_uploaded_wheel(request)
         with TemporaryDirectory() as directory:
@@ -154,11 +128,9 @@ def review_wheel(request):
     return JsonResponse(payload)
 
 
-@csrf_exempt  # Authenticated exclusively via explicit bearer token header.
+@csrf_exempt
 @require_POST
 def install_wheel(request):
-    if (denied := _access_error(request)) is not None:
-        return denied
     try:
         filename, contents = _read_uploaded_wheel(request)
     except ValueError as exc:
@@ -189,12 +161,9 @@ def install_wheel(request):
         _lease.release(_resource, "package management API")
 
 
-@csrf_exempt  # Authenticated exclusively via explicit bearer token header.
+@csrf_exempt
 @require_POST
 def uninstall_package(request, package_id: str):
-    if (denied := _access_error(request)) is not None:
-        return denied
-
     try:
         _lease.acquire(_resource, "package management API")
     except ResourceBusyError:

@@ -10,9 +10,6 @@ from iotsploit_cli import output
 from iotsploit_core.utils import iots_logger
 import os
 import socket
-from pathlib import Path
-from secrets import token_hex
-from tempfile import NamedTemporaryFile
 from typing import Tuple
 
 from django.conf import settings
@@ -25,22 +22,6 @@ logger = iots_logger.get_logger(__name__)
 
 runserver_parser = cmd2.Cmd2ArgumentParser(description="Start the backend service suite")
 add_service_start_arguments(runserver_parser)
-
-
-def _configure_local_package_access(env, api_url, ws_url):
-    cache = Path(env.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "iotsploit"
-    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-    token = token_hex(32)
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=cache, delete=False) as credential:
-        path = Path(credential.name)
-        credential.write(f"{api_url}\n{ws_url}\n{token}\n")
-    try:
-        path.replace(cache / "local-plugin-packages")
-    finally:
-        path.unlink(missing_ok=True)
-
-    env["IOTSPLOIT_PLUGIN_PACKAGES_HTTP_HOST"] = api_url.removeprefix("http://")
-    env["IOTSPLOIT_PLUGIN_PACKAGES_HTTP_TOKEN"] = token
 
 
 class DjangoCommands(BaseCommands):
@@ -219,12 +200,6 @@ class DjangoCommands(BaseCommands):
             os.environ["IOTSPLOIT_MCP_URL"] = mcp_url
             self._service_api_base_url = api_base_url
             service_env = os.environ.copy()
-            django_env = service_env.copy()
-            if sys.platform == "linux" and host == "127.0.0.1":
-                try:
-                    _configure_local_package_access(django_env, api_base_url, ws_base_url)
-                except OSError:
-                    logger.warning("Could not prepare local plugin package access", exc_info=True)
             
             if distributed:
                 logger.debug("Running Django command: %s", ' '.join(django_cmd))
@@ -244,7 +219,7 @@ class DjangoCommands(BaseCommands):
                     stdout=django_stdout,
                     stderr=django_stderr,
                     universal_newlines=True,
-                    env=django_env,
+                    env=service_env,
                 )
             
             daphne_stdout, daphne_stderr, _ = self._service_stdio("daphne")
@@ -253,7 +228,7 @@ class DjangoCommands(BaseCommands):
                 stdout=daphne_stdout,
                 stderr=daphne_stderr,
                 universal_newlines=True,
-                env=django_env,
+                env=service_env,
             )
             
             # Start the MCP HTTP server in its own process group so that we can
