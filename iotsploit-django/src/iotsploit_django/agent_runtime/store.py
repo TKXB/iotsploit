@@ -32,6 +32,11 @@ def load(client_key, session_id):
     return AssistantSession.objects.get(client_key=client_key, id=uuid.UUID(str(session_id)))
 
 
+@database_sync_to_async
+def delete(session):
+    session.delete()
+
+
 def event_dict(event):
     return {
         "type": event.type,

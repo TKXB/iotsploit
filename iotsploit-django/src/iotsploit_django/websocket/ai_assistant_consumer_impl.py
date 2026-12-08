@@ -93,6 +93,12 @@ class AIAssistantConsumer(AsyncJsonWebsocketConsumer):
                 await self.select(session["id"])
             elif kind == "session.load":
                 await self.select(data["session_id"], max(0, int(data.get("after", 0))))
+            elif kind == "session.delete":
+                session = await store.load(self.client_key, data["session_id"])
+                await runtime.delete(session)
+                if self.selected == str(session.id):
+                    self.selected = None
+                await self.send_sessions()
             elif kind in {"turn.send", "quick_action.run", "turn.cancel"}:
                 session = await store.load(self.client_key, data["session_id"])
                 if kind == "turn.cancel":

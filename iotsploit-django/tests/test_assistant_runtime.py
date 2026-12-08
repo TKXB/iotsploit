@@ -370,6 +370,19 @@ def test_cancelling_a_queued_turn_releases_the_session(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_deleting_a_conversation_removes_it_with_its_events(db):
+    first = AssistantSession.objects.create(client_key="first")
+    second = AssistantSession.objects.create(client_key="second")
+    store.append.func(first.id, uuid.uuid4(), "user.message", {"text": "List devices"})
+    first_id = first.id
+
+    store.delete.func(first)
+
+    assert not AssistantSession.objects.filter(id=first_id).exists()
+    assert not AssistantEvent.objects.filter(session_id=first_id).exists()
+    assert AssistantSession.objects.filter(id=second.id).exists()
+
+
 def test_api_conversations_pin_the_default_configuration(monkeypatch):
     monkeypatch.setattr(store, "config", AsyncMock(return_value=SimpleNamespace(id=7, provider="openai")))
     create = AsyncMock(return_value={"id": "conversation"})

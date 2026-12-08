@@ -160,6 +160,12 @@ class AssistantRuntime:
             if task.cancelled():
                 await self.emit(session_id, task.get_name(), "turn.cancelled", {})
 
+    async def delete(self, session):
+        session_id = str(session.id)
+        await self.cancel(session_id)
+        self.listeners.pop(session_id, None)
+        await store.delete(session)
+
     async def close(self):
         tasks = tuple(self.active.values())
         for task in tasks:
