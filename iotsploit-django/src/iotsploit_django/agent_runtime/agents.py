@@ -9,6 +9,18 @@ import re
 import shutil
 import signal
 
+from .mcp_policy import (
+    MCP_OFFLINE_ERROR,
+    MCP_SERVER_NAME,
+    QODER_MCP_BRIDGE_TOOLS,
+    ensure_loopback_no_proxy,
+    format_tool_output,
+    is_tool_error,
+    mcp_http_config,
+    mcp_url,
+    strip_mcp_prefix,
+)
+
 
 MINIMUM = {"claude": (2, 1, 248), "codex": (0, 160, 0), "opencode": (1, 17, 18), "qoderclicn": (1, 1, 106)}
 QODER_CALL_MARKER = "<｜DSML｜ calls>"
@@ -94,17 +106,19 @@ async def discover(manual=None):
 
 
 def prepare(engine, folder, native_id):
-    """Only credentials are reused. User/project hooks and MCP configs are not."""
+    """Only credentials are reused. User/project hooks and external MCP configs are not."""
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     if engine == "qoderclicn":
         return prepare_qoder(folder, native_id)
+    url = mcp_url()
     env = os.environ.copy()
     for key in list(env):
         if key.startswith(("CODEX_", "CLAUDE_", "OPENCODE_")):
             env.pop(key)
+    ensure_loopback_no_proxy(env, url)
     if engine == "claude":
         config = folder / "mcp.json"
-        config.write_text(json.dumps({"mcpServers": {}}))
+        config.write_text(json.dumps(mcp_http_config(url)))
         args = [
             "--bare",
             "--restricted",
@@ -117,6 +131,10 @@ def prepare(engine, folder, native_id):
             "--include-partial-messages",
             "--tools",
             "",
+            "--permission-mode",
+            "dontAsk",
+            "--allowed-tools",
+            f"mcp__{MCP_SERVER_NAME}__*",
             "--strict-mcp-config",
             "--mcp-config",
             str(config),
@@ -141,7 +159,20 @@ def prepare(engine, folder, native_id):
             shutil.copyfile(auth, destination)
             destination.chmod(0o600)
         config = folder / "opencode.json"
-        config.write_text(json.dumps({"permission": {"*": "deny"}, "mcp": {}}))
+        config.write_text(
+            json.dumps(
+                {
+                    "permission": {"*": "deny", f"{MCP_SERVER_NAME}_*": "allow"},
+                    "mcp": {
+                        MCP_SERVER_NAME: {
+                            "type": "remote",
+                            "url": url,
+                            "enabled": True,
+                        }
+                    },
+                }
+            )
+        )
         env["OPENCODE_CONFIG"] = str(config)
         return ["run", "--format", "json", *(["--session", native_id] if native_id else [])], env
     home = folder / "codex"
@@ -157,6 +188,9 @@ def prepare(engine, folder, native_id):
         "[features]\nshell_tool = false\nunified_exec = false\napps = false\nplugins = false\n"
         "multi_agent = false\ncode_mode = false\nbrowser_use = false\ncomputer_use = false\n"
         "image_generation = false\n"
+        f"\n[mcp_servers.{MCP_SERVER_NAME}]\n"
+        f"url = {json.dumps(url)}\n"
+        "required = true\n"
     )
     env["CODEX_HOME"] = str(home)
     return ["app-server", "--strict-config"], env
@@ -176,6 +210,7 @@ def prepare_qoder(folder, native_id):
     if not (auth / "user").is_file():
         raise ValueError(qoder_error("sign in"))
 
+    url = mcp_url()
     env = {
         key: value
         for key, value in os.environ.items()
@@ -186,9 +221,10 @@ def prepare_qoder(folder, native_id):
     env.update(HOME=str(home), USERPROFILE=str(home))
     for kind in ("CONFIG", "DATA", "STATE", "CACHE"):
         env[f"XDG_{kind}_HOME"] = str(home / kind.lower())
+    ensure_loopback_no_proxy(env, url)
 
     config = folder / "mcp.json"
-    config.write_text(json.dumps({"mcpServers": {}}))
+    config.write_text(json.dumps(mcp_http_config(url)))
     args = [
         "--config-dir", str(profile),
         "--print",
@@ -196,20 +232,69 @@ def prepare_qoder(folder, native_id):
         "--output-format", "stream-json",
         "--include-partial-messages",
         "--tools", "",
-        "--disallowed-tools", "mcp_call,mcp_get,mcp_list,ImageUnderstand",
+        "--disallowed-tools", "ImageUnderstand",
+        "--allowed-tools", f"mcp_list,mcp_get,mcp__{MCP_SERVER_NAME}__*",
         "--permission-mode", "dont_ask",
         "--strict-mcp-config",
         "--mcp-config", str(config),
         "--setting-sources", "",
         "--settings", '{"disableAllHooks":true}',
         "--append-system-prompt",
-        "This is a text-only chat. If the user asks you to run a command, inspect files, or query an MCP server, "
-        "explain that you cannot do so in this chat. Reply in plain language.",
+        f"Use the {MCP_SERVER_NAME} MCP server tools when answering IoTSploit questions or operating IoTSploit "
+        "devices and plugins. Do not attempt shell commands, filesystem access, or hooks; explain that local "
+        "shell and file access are disabled in this chat.",
         "--max-model-request-retries", "0",
     ]
     if native_id:
         args += ["--resume", native_id]
     return args, env
+
+
+def _validate_init_event(engine, event):
+    plugins = event.get("plugins") or []
+    mcp_servers = event.get("mcp_servers") or []
+    tools = event.get("tools") or []
+    prefix = f"mcp__{MCP_SERVER_NAME}__"
+
+    unexpected_tools = [
+        tool
+        for tool in tools
+        if not (
+            isinstance(tool, str)
+            and (
+                tool.startswith(prefix)
+                or (engine == "qoderclicn" and tool in QODER_MCP_BRIDGE_TOOLS)
+            )
+        )
+    ]
+    unexpected_servers = []
+    iotsploit_server = None
+    for server in mcp_servers:
+        name = server.get("name") if isinstance(server, dict) else server
+        if name == MCP_SERVER_NAME:
+            iotsploit_server = server
+        else:
+            unexpected_servers.append(server)
+
+    unexpected = {}
+    if plugins:
+        unexpected["plugins"] = plugins
+    if unexpected_tools:
+        unexpected["tools"] = unexpected_tools
+    if unexpected_servers:
+        unexpected["mcp_servers"] = unexpected_servers
+    if unexpected:
+        logging.getLogger(__name__).warning(
+            "%s started with unexpected capabilities enabled: %s", engine, unexpected
+        )
+        if engine == "qoderclicn":
+            raise ValueError("Qoder China started with unexpected tools or plugins enabled.")
+        raise ValueError("Agent started with unexpected tools or plugins enabled.")
+
+    if iotsploit_server is None or (
+        isinstance(iotsploit_server, dict) and iotsploit_server.get("status") != "connected"
+    ):
+        raise ValueError(MCP_OFFLINE_ERROR)
 
 
 async def cli_turn(session, prompt, emit):
@@ -254,6 +339,8 @@ async def cli_turn(session, prompt, emit):
             completed = False
             qoder_ready = False
             pending_text = ""
+            pending_tools = {}
+            mcp_prefix = f"mcp__{MCP_SERVER_NAME}__"
 
             async def emit_text(text):
                 nonlocal pending_text
@@ -279,22 +366,69 @@ async def cli_turn(session, prompt, emit):
                 if native:
                     session.native_session_id = native
                 kind = event.get("type")
-                if qoder and kind == "system" and event.get("subtype") == "init":
-                    unexpected = {
-                        key: event.get(key)
-                        for key in ("tools", "mcp_servers", "plugins")
-                        if event.get(key) != []
-                    }
-                    if unexpected:
-                        logging.getLogger(__name__).warning(
-                            "Qoder China started with unexpected capabilities enabled: %s", unexpected
-                        )
-                        raise ValueError("Qoder China did not start with tools and plugins disabled.")
-                    qoder_ready = True
+                if session.engine in {"qoderclicn", "claude"} and kind == "system" and event.get("subtype") == "init":
+                    _validate_init_event(session.engine, event)
+                    if qoder:
+                        qoder_ready = True
                 if kind == "stream_event":
                     delta = event.get("event", {}).get("delta", {})
                     if delta.get("type") == "text_delta":
                         await emit_text(delta["text"])
+                elif kind == "assistant" and session.engine in {"qoderclicn", "claude"}:
+                    for block in event.get("message", {}).get("content", []):
+                        if not isinstance(block, dict) or block.get("type") != "tool_use":
+                            continue
+                        call_id = str(block.get("id") or "")
+                        raw_name = str(block.get("name") or "")
+                        raw_input = block.get("input") if isinstance(block.get("input"), dict) else {}
+                        target = None
+                        arguments = {}
+                        if raw_name == "mcp_call":
+                            target = strip_mcp_prefix(raw_input.get("toolName") or raw_input.get("name") or raw_name)
+                            arguments = raw_input.get("arguments") if isinstance(raw_input.get("arguments"), dict) else {}
+                        elif raw_name.startswith(mcp_prefix):
+                            target = strip_mcp_prefix(raw_name)
+                            arguments = raw_input
+                        if target and call_id and call_id not in pending_tools:
+                            pending_tools[call_id] = target
+                            await emit("tool.start", {"name": target, "arguments": arguments, "call_id": call_id})
+                elif kind == "user" and session.engine in {"qoderclicn", "claude"}:
+                    for block in event.get("message", {}).get("content", []):
+                        if not isinstance(block, dict) or block.get("type") != "tool_result":
+                            continue
+                        call_id = str(block.get("tool_use_id") or "")
+                        if call_id in pending_tools:
+                            target = pending_tools.pop(call_id)
+                            output = format_tool_output(block.get("content"))
+                            error = is_tool_error(output, block.get("is_error"))
+                            await emit(
+                                "tool.error" if error else "tool.result",
+                                {"name": target, "output": output, "call_id": call_id},
+                            )
+                elif kind == "tool_use" and session.engine == "opencode":
+                    part = event.get("part") if isinstance(event.get("part"), dict) else {}
+                    state = part.get("state") if isinstance(part.get("state"), dict) else {}
+                    call_id = str(part.get("callID") or part.get("id") or "")
+                    target = strip_mcp_prefix(part.get("tool") or "")
+                    status = state.get("status")
+                    arguments = state.get("input") if isinstance(state.get("input"), dict) else {}
+                    if target and call_id:
+                        if status in {"pending", "running"} and call_id not in pending_tools:
+                            pending_tools[call_id] = target
+                            await emit("tool.start", {"name": target, "arguments": arguments, "call_id": call_id})
+                        elif status in {"completed", "error"}:
+                            if call_id not in pending_tools:
+                                await emit("tool.start", {"name": target, "arguments": arguments, "call_id": call_id})
+                            else:
+                                pending_tools.pop(call_id, None)
+                            output = format_tool_output(
+                                state.get("error") if status == "error" else state.get("output")
+                            )
+                            error = is_tool_error(output, status == "error")
+                            await emit(
+                                "tool.error" if error else "tool.result",
+                                {"name": target, "output": output, "call_id": call_id},
+                            )
                 elif kind == "text":
                     await emit_text(event.get("part", {}).get("text", ""))
                 elif kind == "result":
@@ -320,6 +454,7 @@ async def cli_turn(session, prompt, emit):
 async def codex_turn(process, session, prompt, emit):
     sequence = 0
     completed_status = None
+    pending_tools = {}
 
     async def send(message):
         process.stdin.write((json.dumps(message) + "\n").encode())
@@ -333,6 +468,38 @@ async def codex_turn(process, session, prompt, emit):
             await send({"id": event["id"], "error": {"code": -32601, "message": "Interactive actions unavailable"}})
         elif method == "item/agentMessage/delta":
             await emit("text.delta", {"text": params.get("delta", "")})
+        elif method == "item/started":
+            item = params.get("item") if isinstance(params.get("item"), dict) else {}
+            if item.get("type") == "mcpToolCall":
+                call_id = str(item.get("id") or "")
+                target = strip_mcp_prefix(item.get("tool") or item.get("name") or "")
+                arguments = item.get("arguments") if isinstance(item.get("arguments"), dict) else {}
+                if target and call_id and call_id not in pending_tools:
+                    pending_tools[call_id] = target
+                    await emit("tool.start", {"name": target, "arguments": arguments, "call_id": call_id})
+        elif method == "item/completed":
+            item = params.get("item") if isinstance(params.get("item"), dict) else {}
+            if item.get("type") == "mcpToolCall":
+                call_id = str(item.get("id") or "")
+                target = pending_tools.pop(call_id, strip_mcp_prefix(item.get("tool") or item.get("name") or ""))
+                if target and call_id:
+                    err_obj = item.get("error")
+                    res_obj = item.get("result")
+                    raw_output = (
+                        err_obj.get("message")
+                        if isinstance(err_obj, dict) and "message" in err_obj
+                        else (
+                            err_obj
+                            if err_obj is not None
+                            else (res_obj.get("content") if isinstance(res_obj, dict) else res_obj)
+                        )
+                    )
+                    output = format_tool_output(raw_output)
+                    error = is_tool_error(output, bool(err_obj) or item.get("status") == "failed")
+                    await emit(
+                        "tool.error" if error else "tool.result",
+                        {"name": target, "output": output, "call_id": call_id},
+                    )
         elif method == "turn/completed":
             completed_status = params["turn"]["status"]
 
@@ -345,7 +512,10 @@ async def codex_turn(process, session, prompt, emit):
             event = json.loads(line)
             if event.get("id") == request_id and "method" not in event:
                 if "error" in event:
-                    raise ValueError(agent_error(event["error"].get("message", "")))
+                    message = str(event["error"].get("message", ""))
+                    if any(word in message.lower() for word in ("mcp", MCP_SERVER_NAME, "connection refused")):
+                        raise ValueError(MCP_OFFLINE_ERROR)
+                    raise ValueError(agent_error(message))
                 return event.get("result", {})
             await notification(event)
         raise ValueError("Codex disconnected before completing the request.")

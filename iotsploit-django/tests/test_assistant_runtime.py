@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 import uuid
@@ -40,29 +41,43 @@ def test_private_conversations_have_ordered_unique_events(db):
 
 
 @pytest.mark.parametrize("engine", ["claude", "codex", "opencode"])
-def test_cli_configuration_excludes_shell_and_inherited_tools(tmp_path, monkeypatch, engine):
+def test_cli_configuration_enables_iotsploit_mcp_and_excludes_shell_tools(tmp_path, monkeypatch, engine):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "user-codex"))
     monkeypatch.setenv("OPENCODE_CONFIG", "untrusted-project.json")
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "user-data"))
+    monkeypatch.setenv("IOTSPLOIT_MCP_URL", "http://127.0.0.1:9900/mcp")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:7897")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
     folder = tmp_path / "conversation"
 
     args, env = agents.prepare(engine, folder, "session-123")
 
+    assert "127.0.0.1" in env["NO_PROXY"] and "localhost" in env["NO_PROXY"]
     if engine == "claude":
         assert args[args.index("--tools") + 1] == ""
         assert "--restricted" in args and "--strict-mcp-config" in args and "--bare" in args
+        assert args[args.index("--permission-mode") + 1] == "dontAsk"
+        assert args[args.index("--allowed-tools") + 1] == "mcp__iotsploit__*"
         assert args[args.index("--resume") + 1] == "session-123"
-        assert json.loads((folder / "mcp.json").read_text()) == {"mcpServers": {}}
+        assert json.loads((folder / "mcp.json").read_text()) == {
+            "mcpServers": {"iotsploit": {"type": "http", "url": "http://127.0.0.1:9900/mcp"}}
+        }
     elif engine == "codex":
         config = (folder / "codex" / "config.toml").read_text()
         assert 'sandbox_mode = "read-only"' in config
         assert "shell_tool = false" in config and "apps = false" in config
-        assert "mcp_servers" not in config
+        assert "[mcp_servers.iotsploit]" in config
+        assert 'url = "http://127.0.0.1:9900/mcp"' in config
+        assert "required = true" in config
         assert env["CODEX_HOME"] != str(tmp_path / "user-codex")
     else:
         config = json.loads((folder / "opencode.json").read_text())
-        assert config == {"permission": {"*": "deny"}, "mcp": {}}
+        assert config == {
+            "permission": {"*": "deny", "iotsploit_*": "allow"},
+            "mcp": {"iotsploit": {"type": "remote", "url": "http://127.0.0.1:9900/mcp", "enabled": True}},
+        }
         assert env["OPENCODE_CONFIG"] != "untrusted-project.json"
         assert env["XDG_CONFIG_HOME"].startswith(str(folder))
         assert "--session" in args
@@ -90,40 +105,100 @@ def test_discovery_lists_shadowed_binaries_in_version_order(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize(
-    "tools,chunks,expected_text,expected_error",
+    "tools,mcp_servers,plugins,chunks,expected_text,expected_error",
     [
-        pytest.param([], ["Hello"], "Hello", None, id="normal-text"),
         pytest.param(
-            ["mcp_call"], ["Hello"], "", "Qoder China did not start with tools and plugins disabled.",
-            id="tools-enabled",
+            ["mcp_call", "mcp_get", "mcp_list"],
+            [{"name": "iotsploit", "status": "connected"}],
+            [],
+            ["Hello"],
+            "Hello",
+            None,
+            id="normal-text",
         ),
         pytest.param(
-            [], ["I need more context.\n<｜DSML｜ calls>", "Internal call payload"],
-            "I need more context.\n", "Qoder China attempted a tool call. No command was run.",
+            ["mcp_call", "Bash"],
+            [{"name": "iotsploit", "status": "connected"}],
+            [],
+            ["Hello"],
+            "",
+            "Qoder China started with unexpected tools or plugins enabled.",
+            id="unexpected-tool-enabled",
+        ),
+        pytest.param(
+            ["mcp_call"],
+            [{"name": "iotsploit", "status": "connected"}, {"name": "other", "status": "connected"}],
+            [],
+            ["Hello"],
+            "",
+            "Qoder China started with unexpected tools or plugins enabled.",
+            id="unexpected-mcp-server",
+        ),
+        pytest.param(
+            ["mcp_call"],
+            [{"name": "iotsploit", "status": "connected"}],
+            ["some-plugin"],
+            ["Hello"],
+            "",
+            "Qoder China started with unexpected tools or plugins enabled.",
+            id="unexpected-plugin",
+        ),
+        pytest.param(
+            ["mcp_call", "mcp_get", "mcp_list"],
+            [{"name": "iotsploit", "status": "disconnected"}],
+            [],
+            ["Hello"],
+            "",
+            "IoTSploit MCP server is unreachable. Start iotsploit-mcp and try again.",
+            id="mcp-offline",
+        ),
+        pytest.param(
+            ["mcp_call", "mcp_get", "mcp_list"],
+            [{"name": "iotsploit", "status": "connected"}],
+            [],
+            ["I need more context.\n<｜DSML｜ calls>", "Internal call payload"],
+            "I need more context.\n",
+            "Qoder China attempted a tool call. No command was run.",
             id="tool-marker",
         ),
         pytest.param(
-            [], ["I need more context.\n<", "｜DS", "ML｜ call", "s>Internal call payload"],
-            "I need more context.\n", "Qoder China attempted a tool call. No command was run.",
+            ["mcp_call", "mcp_get", "mcp_list"],
+            [{"name": "iotsploit", "status": "connected"}],
+            [],
+            ["I need more context.\n<", "｜DS", "ML｜ call", "s>Internal call payload"],
+            "I need more context.\n",
+            "Qoder China attempted a tool call. No command was run.",
             id="split-tool-marker",
         ),
         pytest.param(
-            [], ["Try `ls -la` when x <", " 3. A literal <", "｜DSML"],
-            "Try `ls -la` when x < 3. A literal <｜DSML", None,
+            ["mcp_call", "mcp_get", "mcp_list"],
+            [{"name": "iotsploit", "status": "connected"}],
+            [],
+            ["Try `ls -la` when x <", " 3. A literal <", "｜DSML"],
+            "Try `ls -la` when x < 3. A literal <｜DSML",
+            None,
             id="command-example-and-incomplete-prefix",
         ),
     ],
 )
-def test_qoder_runtime_transcript(tmp_path, monkeypatch, tools, chunks, expected_text, expected_error):
+def test_qoder_runtime_transcript(tmp_path, monkeypatch, tools, mcp_servers, plugins, chunks, expected_text, expected_error):
     monkeypatch.setenv("IOTSPLOIT_ASSISTANT_STATE_DIR", str(tmp_path / "sessions"))
     monkeypatch.setenv("QODER_CONFIG_DIR", str(tmp_path / "untrusted"))
+    monkeypatch.setenv("IOTSPLOIT_MCP_URL", "http://127.0.0.1:9900/mcp")
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     auth = tmp_path / ".qoder-cn" / ".auth"
     auth.mkdir(parents=True)
     (auth / "user").write_text("test credential")
     (auth.parent / "settings.json").write_text('{"hooks":{"Stop":[]}}')
     events = [
-        {"type": "system", "subtype": "init", "tools": tools, "mcp_servers": [], "plugins": [], "session_id": "qoder-1"},
+        {
+            "type": "system",
+            "subtype": "init",
+            "tools": tools,
+            "mcp_servers": mcp_servers,
+            "plugins": plugins,
+            "session_id": "qoder-1",
+        },
         *({"type": "stream_event", "event": {"delta": {"type": "text_delta", "text": text}}} for text in chunks),
         {"type": "result", "is_error": False},
     ]
@@ -163,22 +238,127 @@ def test_qoder_runtime_transcript(tmp_path, monkeypatch, tools, chunks, expected
     assert terminal == ([("turn.error", {"message": expected_error})] if expected_error else [("turn.done", {})])
     args, env = spawn.await_args.args, spawn.await_args.kwargs["env"]
     assert args[args.index("--resume") + 1] == "qoder-1"
-    assert args[args.index("--disallowed-tools") + 1] == "mcp_call,mcp_get,mcp_list,ImageUnderstand"
-    assert "text-only chat" in args[args.index("--append-system-prompt") + 1]
+    assert args[args.index("--disallowed-tools") + 1] == "ImageUnderstand"
+    assert args[args.index("--allowed-tools") + 1] == "mcp_list,mcp_get,mcp__iotsploit__*"
+    assert "iotsploit MCP server" in args[args.index("--append-system-prompt") + 1]
+    assert json.loads((tmp_path / "sessions" / "chat" / "mcp.json").read_text()) == {
+        "mcpServers": {"iotsploit": {"type": "http", "url": "http://127.0.0.1:9900/mcp"}}
+    }
     assert "QODER_CONFIG_DIR" not in env
     private_profile = Path(env["HOME"]) / ".qoder-cn"
     assert (private_profile / ".auth" / "user").read_text() == "test credential"
     assert not (private_profile / "settings.json").exists()
 
 
+def test_qoder_forwards_mcp_tool_events(tmp_path, monkeypatch):
+    monkeypatch.setenv("IOTSPLOIT_ASSISTANT_STATE_DIR", str(tmp_path / "sessions"))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    auth = tmp_path / ".qoder-cn" / ".auth"
+    auth.mkdir(parents=True)
+    (auth / "user").write_text("test credential")
+    events = [
+        {
+            "type": "system",
+            "subtype": "init",
+            "tools": ["mcp_call", "mcp_get", "mcp_list"],
+            "mcp_servers": [{"name": "iotsploit", "status": "connected"}],
+            "plugins": [],
+            "session_id": "qoder-2",
+        },
+        {
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {"type": "tool_use", "id": "get-1", "name": "mcp_get", "input": {"toolName": "mcp__iotsploit__list_device_drivers"}},
+                ]
+            },
+        },
+        {
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "call-1",
+                        "name": "mcp_call",
+                        "input": {"toolName": "mcp__iotsploit__list_device_drivers", "arguments": {}},
+                    },
+                ]
+            },
+        },
+        {
+            "type": "user",
+            "message": {
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "call-1", "is_error": False, "content": '{"status":"success","drivers":["drv_esp32"]}'},
+                ]
+            },
+        },
+        {"type": "stream_event", "event": {"delta": {"type": "text_delta", "text": "Found drv_esp32"}}},
+        {"type": "result", "is_error": False},
+    ]
+
+    async def stream():
+        for event in events:
+            yield json.dumps(event).encode()
+
+    process = SimpleNamespace(
+        stdin=Mock(drain=AsyncMock()),
+        stdout=stream(),
+        stderr=SimpleNamespace(read=AsyncMock(return_value=b"")),
+        wait=AsyncMock(),
+        returncode=0,
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    session = SimpleNamespace(
+        id="chat-tools", mode="local", title="New conversation", history=[],
+        engine="qoderclicn", binary_path="/bin/qoderclicn", native_session_id="",
+    )
+    emit = AsyncMock()
+
+    asyncio.run(agents.cli_turn(session, "Which drivers?", emit))
+
+    emitted = [call.args for call in emit.await_args_list]
+    assert emitted == [
+        ("tool.start", {"name": "list_device_drivers", "arguments": {}, "call_id": "call-1"}),
+        ("tool.result", {"name": "list_device_drivers", "output": '{"status":"success","drivers":["drv_esp32"]}', "call_id": "call-1"}),
+        ("text.delta", {"text": "Found drv_esp32"}),
+    ]
+
+
+def _fake_mcp_session(tools=None, call_results=None):
+    from contextlib import asynccontextmanager
+
+    tools = tools or []
+    call_results = call_results or {}
+
+    class FakeMCP:
+        async def list_tools(self):
+            return SimpleNamespace(tools=tools)
+
+        async def call_tool(self, name, arguments):
+            return call_results[name](arguments)
+
+    @asynccontextmanager
+    async def open_session(url):
+        yield FakeMCP()
+
+    return open_session
+
+
 @pytest.mark.parametrize("finish_reason", ["stop", "length", None])
-def test_openai_streams_text_without_mcp(monkeypatch, finish_reason):
-    import openai
+def test_openai_streams_text_with_mcp_tools(monkeypatch, finish_reason):
+    mcp_tool = SimpleNamespace(
+        name="list_device_drivers",
+        description="List available device drivers.",
+        inputSchema={"type": "object", "properties": {}},
+    )
+    monkeypatch.setattr(providers, "_open_mcp_session", _fake_mcp_session(tools=[mcp_tool]))
 
     async def chunks():
         for text, reason in [("Hello", None), (None, finish_reason)]:
             yield SimpleNamespace(
-                choices=[SimpleNamespace(finish_reason=reason, delta=SimpleNamespace(content=text))]
+                choices=[SimpleNamespace(finish_reason=reason, delta=SimpleNamespace(content=text, tool_calls=None))]
             )
 
     class Client:
@@ -190,7 +370,11 @@ def test_openai_streams_text_without_mcp(monkeypatch, finish_reason):
         async def __aexit__(self, *args):
             pass
 
-    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kwargs: Client())
+    monkeypatch.setitem(
+        sys.modules,
+        "openai",
+        SimpleNamespace(AsyncOpenAI=lambda **kwargs: Client(), AsyncAzureOpenAI=lambda **kwargs: Client()),
+    )
     history = [
         {"role": "user", "content": "Earlier question"},
         {"role": "assistant", "content": None, "tool_calls": [{}]},
@@ -213,9 +397,189 @@ def test_openai_streams_text_without_mcp(monkeypatch, finish_reason):
             asyncio.run(providers.api_turn(session, config, emit))
         assert session.history is history
     request = Client.chat.completions.create.await_args.kwargs
-    assert "tools" not in request
+    assert request["tools"][0]["function"]["name"] == "list_device_drivers"
     assert request["messages"][1:] == [history[0], history[-1]]
     emit.assert_awaited_once_with("text.delta", {"text": "Hello"})
+
+
+def test_openai_executes_mcp_tool_loop(monkeypatch):
+    mcp_tool = SimpleNamespace(
+        name="list_device_drivers",
+        description="List drivers",
+        inputSchema={"type": "object", "properties": {}},
+    )
+    monkeypatch.setattr(
+        providers,
+        "_open_mcp_session",
+        _fake_mcp_session(
+            tools=[mcp_tool],
+            call_results={
+                "list_device_drivers": lambda args: SimpleNamespace(
+                    isError=False,
+                    content=[SimpleNamespace(text='{"status":"success","drivers":["drv_esp32"]}')],
+                )
+            },
+        ),
+    )
+
+    round_num = 0
+
+    async def chunks():
+        nonlocal round_num
+        round_num += 1
+        if round_num == 1:
+            yield SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        finish_reason=None,
+                        delta=SimpleNamespace(
+                            content=None,
+                            tool_calls=[
+                                SimpleNamespace(
+                                    index=0,
+                                    id="call-42",
+                                    function=SimpleNamespace(name="list_device_drivers", arguments="{}"),
+                                )
+                            ],
+                        ),
+                    )
+                ]
+            )
+            yield SimpleNamespace(
+                choices=[SimpleNamespace(finish_reason="tool_calls", delta=SimpleNamespace(content=None, tool_calls=None))]
+            )
+        else:
+            yield SimpleNamespace(
+                choices=[SimpleNamespace(finish_reason=None, delta=SimpleNamespace(content="Found drv_esp32", tool_calls=None))]
+            )
+            yield SimpleNamespace(
+                choices=[SimpleNamespace(finish_reason="stop", delta=SimpleNamespace(content=None, tool_calls=None))]
+            )
+
+    class Client:
+        chat = SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(side_effect=lambda **kw: chunks())))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+    monkeypatch.setitem(
+        sys.modules,
+        "openai",
+        SimpleNamespace(AsyncOpenAI=lambda **kwargs: Client(), AsyncAzureOpenAI=lambda **kwargs: Client()),
+    )
+    session = SimpleNamespace(history=[{"role": "user", "content": "Which drivers?"}])
+    config = SimpleNamespace(
+        provider="openai", model_name="model", api_url="https://example.test/v1", extra_config={},
+        get_api_key=lambda: "test-key",
+    )
+    emit = AsyncMock()
+
+    asyncio.run(providers.api_turn(session, config, emit))
+
+    assert [call.args for call in emit.await_args_list] == [
+        ("tool.start", {"name": "list_device_drivers", "arguments": {}, "call_id": "call-42"}),
+        ("tool.result", {"name": "list_device_drivers", "output": '{"status":"success","drivers":["drv_esp32"]}', "call_id": "call-42"}),
+        ("text.delta", {"text": "Found drv_esp32"}),
+    ]
+    assert session.history[-1] == {"role": "assistant", "content": "Found drv_esp32"}
+
+
+def test_claude_and_opencode_forward_mcp_tool_events(tmp_path, monkeypatch):
+    monkeypatch.setenv("IOTSPLOIT_ASSISTANT_STATE_DIR", str(tmp_path / "sessions"))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    claude_events = [
+        {
+            "type": "system",
+            "subtype": "init",
+            "tools": ["mcp__iotsploit__list_device_drivers"],
+            "mcp_servers": [{"name": "iotsploit", "status": "connected"}],
+            "plugins": [],
+            "session_id": "claude-1",
+        },
+        {
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {"type": "tool_use", "id": "tu-1", "name": "mcp__iotsploit__list_device_drivers", "input": {}},
+                ]
+            },
+        },
+        {
+            "type": "user",
+            "message": {
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "tu-1", "is_error": False, "content": '{"status":"success","drivers":["drv_esp32"]}'},
+                ]
+            },
+        },
+        {"type": "stream_event", "event": {"delta": {"type": "text_delta", "text": "1 driver"}}},
+        {"type": "result", "is_error": False},
+    ]
+
+    async def claude_stream():
+        for event in claude_events:
+            yield json.dumps(event).encode()
+
+    process = SimpleNamespace(
+        stdin=Mock(drain=AsyncMock()),
+        stdout=claude_stream(),
+        stderr=SimpleNamespace(read=AsyncMock(return_value=b"")),
+        wait=AsyncMock(),
+        returncode=0,
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    session = SimpleNamespace(
+        id="claude-chat", mode="local", title="New conversation", history=[],
+        engine="claude", binary_path="/bin/claude", native_session_id="",
+    )
+    emit = AsyncMock()
+    asyncio.run(agents.cli_turn(session, "Which drivers?", emit))
+    assert [call.args for call in emit.await_args_list] == [
+        ("tool.start", {"name": "list_device_drivers", "arguments": {}, "call_id": "tu-1"}),
+        ("tool.result", {"name": "list_device_drivers", "output": '{"status":"success","drivers":["drv_esp32"]}', "call_id": "tu-1"}),
+        ("text.delta", {"text": "1 driver"}),
+    ]
+
+    opencode_events = [
+        {
+            "type": "tool_use",
+            "part": {
+                "callID": "oc-1",
+                "tool": "iotsploit_list_device_drivers",
+                "state": {"status": "completed", "input": {}, "output": '{"status":"success","drivers":["drv_esp32"]}'},
+            },
+        },
+        {"type": "text", "part": {"text": "1 driver"}},
+        {"type": "step_finish", "part": {"reason": "stop"}},
+    ]
+
+    async def opencode_stream():
+        for event in opencode_events:
+            yield json.dumps(event).encode()
+
+    oc_process = SimpleNamespace(
+        stdin=Mock(drain=AsyncMock()),
+        stdout=opencode_stream(),
+        stderr=SimpleNamespace(read=AsyncMock(return_value=b"")),
+        wait=AsyncMock(),
+        returncode=0,
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=oc_process))
+    oc_session = SimpleNamespace(
+        id="oc-chat", mode="local", title="New conversation", history=[],
+        engine="opencode", binary_path="/bin/opencode", native_session_id="",
+    )
+    oc_emit = AsyncMock()
+    asyncio.run(agents.cli_turn(oc_session, "Which drivers?", oc_emit))
+    assert [call.args for call in oc_emit.await_args_list] == [
+        ("tool.start", {"name": "list_device_drivers", "arguments": {}, "call_id": "oc-1"}),
+        ("tool.result", {"name": "list_device_drivers", "output": '{"status":"success","drivers":["drv_esp32"]}', "call_id": "oc-1"}),
+        ("text.delta", {"text": "1 driver"}),
+    ]
 
 
 def test_runtime_cancels_and_replayed_turn_ids_do_not_execute(monkeypatch):
@@ -275,6 +639,22 @@ def test_codex_protocol_resumes_and_never_grants_permissions(status):
             {"id": 2, "result": {"thread": {"id": "native-thread"}}},
             {"id": 99, "method": "item/commandExecution/requestApproval", "params": {}},
             {"id": 3, "result": {}},
+            {
+                "method": "item/started",
+                "params": {"item": {"id": "mcp-1", "type": "mcpToolCall", "tool": "list_device_drivers", "arguments": {}}},
+            },
+            {
+                "method": "item/completed",
+                "params": {
+                    "item": {
+                        "id": "mcp-1",
+                        "type": "mcpToolCall",
+                        "tool": "list_device_drivers",
+                        "status": "completed",
+                        "result": {"content": [{"type": "text", "text": '{"status":"success","drivers":["drv_esp32"]}'}]},
+                    }
+                },
+            },
             {"method": "item/agentMessage/delta", "params": {"delta": "Found ESP32"}},
             {"method": "turn/completed", "params": {"turn": {"status": status}}},
         ]
@@ -295,13 +675,22 @@ def test_codex_protocol_resumes_and_never_grants_permissions(status):
         assert resume["params"]["sandbox"] == "read-only"
         assert resume["params"]["approvalPolicy"] == "never"
         assert next(r for r in requests if r.get("id") == 99)["error"]["code"] == -32601
-        emit.assert_awaited_with("text.delta", {"text": "Found ESP32"})
+        assert [call.args for call in emit.await_args_list] == [
+            ("tool.start", {"name": "list_device_drivers", "arguments": {}, "call_id": "mcp-1"}),
+            ("tool.result", {"name": "list_device_drivers", "output": '{"status":"success","drivers":["drv_esp32"]}', "call_id": "mcp-1"}),
+            ("text.delta", {"text": "Found ESP32"}),
+        ]
 
     asyncio.run(scenario())
 
 
-def test_anthropic_streams_text_with_legacy_conversation(monkeypatch):
-    import anthropic
+def test_anthropic_streams_text_with_mcp_tools(monkeypatch):
+    mcp_tool = SimpleNamespace(
+        name="list_device_drivers",
+        description="List available device drivers.",
+        inputSchema={"type": "object", "properties": {}},
+    )
+    monkeypatch.setattr(providers, "_open_mcp_session", _fake_mcp_session(tools=[mcp_tool]))
 
     class Stream:
         async def __aenter__(self):
@@ -326,7 +715,7 @@ def test_anthropic_streams_text_with_legacy_conversation(monkeypatch):
         async def __aexit__(self, *args):
             pass
 
-    monkeypatch.setattr(anthropic, "AsyncAnthropic", lambda **kwargs: Client())
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(AsyncAnthropic=lambda **kwargs: Client()))
     session = SimpleNamespace(history=[
         {"role": "user", "content": "Earlier question"},
         {"role": "assistant", "content": [{"type": "text", "text": "Earlier answer"}, {"type": "tool_use"}]},
@@ -342,7 +731,7 @@ def test_anthropic_streams_text_with_legacy_conversation(monkeypatch):
     asyncio.run(providers.api_turn(session, config, emit))
 
     request = Client.messages.stream.call_args.kwargs
-    assert "tools" not in request
+    assert request["tools"][0]["name"] == "list_device_drivers"
     assert request["messages"] == [
         {"role": "user", "content": "Earlier question"},
         {"role": "assistant", "content": "Earlier answer"},
@@ -350,6 +739,83 @@ def test_anthropic_streams_text_with_legacy_conversation(monkeypatch):
     ]
     assert session.history[-1] == {"role": "assistant", "content": "Follow-up answer"}
     emit.assert_awaited_once_with("text.delta", {"text": "Follow-up answer"})
+
+
+def test_anthropic_executes_mcp_tool_loop(monkeypatch):
+    mcp_tool = SimpleNamespace(
+        name="list_device_drivers",
+        description="List drivers",
+        inputSchema={"type": "object", "properties": {}},
+    )
+    monkeypatch.setattr(
+        providers,
+        "_open_mcp_session",
+        _fake_mcp_session(
+            tools=[mcp_tool],
+            call_results={
+                "list_device_drivers": lambda args: SimpleNamespace(
+                    isError=False,
+                    content=[SimpleNamespace(text='{"status":"success","drivers":["drv_esp32"]}')],
+                )
+            },
+        ),
+    )
+
+    round_num = 0
+
+    class Stream:
+        def __init__(self, current):
+            self.current = current
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        @property
+        async def text_stream(self):
+            if self.current == 2:
+                yield "Found drv_esp32"
+
+        async def get_final_message(self):
+            if self.current == 1:
+                return SimpleNamespace(
+                    stop_reason="tool_use",
+                    content=[SimpleNamespace(type="tool_use", id="tu-9", name="list_device_drivers", input={})],
+                )
+            return SimpleNamespace(stop_reason="end_turn", content=[])
+
+    def open_stream(**kwargs):
+        nonlocal round_num
+        round_num += 1
+        return Stream(round_num)
+
+    class Client:
+        messages = SimpleNamespace(stream=Mock(side_effect=open_stream))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(AsyncAnthropic=lambda **kwargs: Client()))
+    session = SimpleNamespace(history=[{"role": "user", "content": "Which drivers?"}])
+    config = SimpleNamespace(
+        provider="anthropic", model_name="model", api_url="https://example.test", extra_config={},
+        get_api_key=lambda: "test-key",
+    )
+    emit = AsyncMock()
+
+    asyncio.run(providers.api_turn(session, config, emit))
+
+    assert [call.args for call in emit.await_args_list] == [
+        ("tool.start", {"name": "list_device_drivers", "arguments": {}, "call_id": "tu-9"}),
+        ("tool.result", {"name": "list_device_drivers", "output": '{"status":"success","drivers":["drv_esp32"]}', "call_id": "tu-9"}),
+        ("text.delta", {"text": "Found drv_esp32"}),
+    ]
+    assert session.history[-1] == {"role": "assistant", "content": "Found drv_esp32"}
 
 
 def test_cancelling_a_queued_turn_releases_the_session(monkeypatch):
