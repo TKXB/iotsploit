@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -195,7 +196,7 @@ def prepare_qoder(folder, native_id):
         "--output-format", "stream-json",
         "--include-partial-messages",
         "--tools", "",
-        "--disallowed-tools", "mcp_call,mcp_get,mcp_list",
+        "--disallowed-tools", "mcp_call,mcp_get,mcp_list,ImageUnderstand",
         "--permission-mode", "dont_ask",
         "--strict-mcp-config",
         "--mcp-config", str(config),
@@ -279,7 +280,15 @@ async def cli_turn(session, prompt, emit):
                     session.native_session_id = native
                 kind = event.get("type")
                 if qoder and kind == "system" and event.get("subtype") == "init":
-                    if any(event.get(key) != [] for key in ("tools", "mcp_servers", "plugins")):
+                    unexpected = {
+                        key: event.get(key)
+                        for key in ("tools", "mcp_servers", "plugins")
+                        if event.get(key) != []
+                    }
+                    if unexpected:
+                        logging.getLogger(__name__).warning(
+                            "Qoder China started with unexpected capabilities enabled: %s", unexpected
+                        )
                         raise ValueError("Qoder China did not start with tools and plugins disabled.")
                     qoder_ready = True
                 if kind == "stream_event":

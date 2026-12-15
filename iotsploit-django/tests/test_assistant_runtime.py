@@ -163,7 +163,7 @@ def test_qoder_runtime_transcript(tmp_path, monkeypatch, tools, chunks, expected
     assert terminal == ([("turn.error", {"message": expected_error})] if expected_error else [("turn.done", {})])
     args, env = spawn.await_args.args, spawn.await_args.kwargs["env"]
     assert args[args.index("--resume") + 1] == "qoder-1"
-    assert args[args.index("--disallowed-tools") + 1] == "mcp_call,mcp_get,mcp_list"
+    assert args[args.index("--disallowed-tools") + 1] == "mcp_call,mcp_get,mcp_list,ImageUnderstand"
     assert "text-only chat" in args[args.index("--append-system-prompt") + 1]
     assert "QODER_CONFIG_DIR" not in env
     private_profile = Path(env["HOME"]) / ".qoder-cn"
