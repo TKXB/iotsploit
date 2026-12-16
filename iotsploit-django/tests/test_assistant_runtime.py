@@ -250,7 +250,21 @@ def test_qoder_runtime_transcript(tmp_path, monkeypatch, tools, mcp_servers, plu
     assert not (private_profile / "settings.json").exists()
 
 
-def test_qoder_forwards_mcp_tool_events(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "terminal, expected_error",
+    [
+        (b'{"type":"result","is_error":false}', None),
+        (
+            b'{"type":"result","result":"unfinished',
+            "Qoder sent an incomplete or invalid response. Check the last result before retrying.",
+        ),
+        (
+            b'{"type":"error","error":"Repeated tool call requires confirmation, but no interactive prompt is available."}',
+            "Qoder stopped because a repeated call needed confirmation.",
+        ),
+    ],
+)
+def test_qoder_forwards_mcp_tool_events(tmp_path, monkeypatch, terminal, expected_error):
     monkeypatch.setenv("IOTSPLOIT_ASSISTANT_STATE_DIR", str(tmp_path / "sessions"))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     auth = tmp_path / ".qoder-cn" / ".auth"
@@ -295,12 +309,12 @@ def test_qoder_forwards_mcp_tool_events(tmp_path, monkeypatch):
             },
         },
         {"type": "stream_event", "event": {"delta": {"type": "text_delta", "text": "Found drv_esp32"}}},
-        {"type": "result", "is_error": False},
     ]
 
     async def stream():
         for event in events:
             yield json.dumps(event).encode()
+        yield terminal
 
     process = SimpleNamespace(
         stdin=Mock(drain=AsyncMock()),
@@ -316,7 +330,13 @@ def test_qoder_forwards_mcp_tool_events(tmp_path, monkeypatch):
     )
     emit = AsyncMock()
 
-    asyncio.run(agents.cli_turn(session, "Which drivers?", emit))
+    turn = agents.cli_turn(session, "Which drivers?", emit)
+    if expected_error:
+        with pytest.raises(ValueError) as exc:
+            asyncio.run(turn)
+        assert str(exc.value) == expected_error
+    else:
+        asyncio.run(turn)
 
     emitted = [call.args for call in emit.await_args_list]
     assert emitted == [

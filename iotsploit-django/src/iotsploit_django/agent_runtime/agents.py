@@ -37,11 +37,24 @@ def agent_error(details):
 
 def qoder_error(details):
     text = str(details).lower()
+    if "repeated tool call requires confirmation" in text:
+        return "Qoder stopped because a repeated call needed confirmation."
     if any(word in text for word in ("quota", "rate limit", "usage limit", "credits", "429", "额度")):
         return "Qoder China reached its usage limit. Check your Qoder plan or try again later."
     if agent_error(text).startswith("needs_login:") or "登录" in text:
         return "needs_login: Run qoderclicn login on the runtime host, then start a new chat."
     return "Qoder China failed. Check that the CLI can reply on the runtime host."
+
+
+def _decode_qoder_event(line):
+    message = "Qoder sent an incomplete or invalid response. Check the last result before retrying."
+    try:
+        event = json.loads(line)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ValueError(message) from exc
+    if not isinstance(event, dict) or not event.get("type"):
+        raise ValueError(message)
+    return event
 
 
 def version_tuple(text):
@@ -242,7 +255,10 @@ def prepare_qoder(folder, native_id):
         "--append-system-prompt",
         f"Use the {MCP_SERVER_NAME} MCP server tools when answering IoTSploit questions or operating IoTSploit "
         "devices and plugins. Do not attempt shell commands, filesystem access, or hooks; explain that local "
-        "shell and file access are disabled in this chat.",
+        "shell and file access are disabled in this chat. "
+        "After an operation times out, call system_status at most once for that timeout. "
+        "It only reports backend health. Use an operation-specific status check if available. "
+        "If you cannot verify progress, say so and stop polling.",
         "--max-model-request-retries", "0",
     ]
     if native_id:
@@ -361,7 +377,7 @@ async def cli_turn(session, prompt, emit):
                     raise ValueError("Qoder China attempted a tool call. No command was run.")
 
             async for line in process.stdout:
-                event = json.loads(line)
+                event = _decode_qoder_event(line) if qoder else json.loads(line)
                 native = event.get("session_id") or event.get("sessionID")
                 if native:
                     session.native_session_id = native
