@@ -1,6 +1,7 @@
 """Single-ASGI-process execution owner; no dependency on Channels consumers."""
 
 import asyncio
+import json
 import os
 from pathlib import Path
 import socket
@@ -51,6 +52,94 @@ QUICK_ACTIONS = (
     },
 )
 _QUICK_ACTIONS_BY_ID = {item["id"]: item for item in QUICK_ACTIONS}
+
+
+def _format_quick_action_response(action, output):
+    """Turn a quick-action tool output into a readable Markdown reply bubble."""
+    text = (output or "").strip()
+    if not text:
+        return f"`{action}` completed with no output."
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return text
+    if not isinstance(data, dict):
+        return f"```json\n{json.dumps(data, indent=2, ensure_ascii=False)}\n```"
+    if data.get("status") == "error" or data.get("success") is False:
+        message = data.get("message") or data.get("error") or text
+        return f"**{action} failed:** {message}"
+
+    if action == "system_health" and isinstance(data.get("health_report"), dict):
+        report = data["health_report"]
+        summary = report.get("summary") or {}
+        tools = report.get("tools") or {}
+        lines = [
+            f"**System health:** `{report.get('system_health', 'unknown')}` "
+            f"(can operate: `{report.get('can_operate', False)}`)",
+        ]
+        if summary:
+            lines.append(
+                f"- Tools: **{summary.get('available_tools', 0)} / {summary.get('total_tools', 0)}** available "
+                f"({summary.get('missing_tools', 0)} missing, {summary.get('required_missing', 0)} required missing)"
+            )
+        missing = tools.get("missing") or []
+        if missing:
+            lines.append(f"- Missing: {', '.join(f'`{m}`' for m in missing[:10])}")
+        return "\n".join(lines)
+
+    if action in {"list_devices", "scan_devices"} and isinstance(data.get("devices"), list):
+        devices = data["devices"]
+        title = "Device scan" if action == "scan_devices" else "Devices"
+        if not devices:
+            return f"**{title}:** No devices found."
+        lines = [f"**{title} ({len(devices)}):**"]
+        for dev in devices[:20]:
+            if isinstance(dev, dict):
+                name = dev.get("name") or dev.get("device_id") or "Unknown"
+                dev_id = dev.get("device_id") or ""
+                dev_type = dev.get("device_type") or ""
+                driver = dev.get("driver") or ""
+                meta = " · ".join(part for part in (dev_type, driver) if part)
+                id_part = f" (`{dev_id}`)" if dev_id and dev_id != name else ""
+                lines.append(f"- **{name}**{id_part}{f' — {meta}' if meta else ''}")
+            else:
+                lines.append(f"- {dev}")
+        if len(devices) > 20:
+            lines.append(f"- *…and {len(devices) - 20} more (expand `{action}` above for full output).*")
+        return "\n".join(lines)
+
+    if action == "get_current_target":
+        target = data.get("target")
+        if not isinstance(target, dict) or not target:
+            return "**Current target:** None selected."
+        name = target.get("name") or target.get("target_id") or "Unnamed"
+        tid = target.get("target_id") or ""
+        parts = [
+            f"type: `{target['type']}`" if target.get("type") else "",
+            f"status: `{target['status']}`" if target.get("status") else "",
+            f"IP: `{target['ip_address']}`" if target.get("ip_address") else "",
+        ]
+        detail = ", ".join(p for p in parts if p)
+        id_part = f" (`{tid}`)" if tid and tid != name else ""
+        return f"**Current target:** **{name}**{id_part}{f' — {detail}' if detail else ''}"
+
+    if action == "list_plugins" and isinstance(data.get("plugins"), list):
+        plugins = data["plugins"]
+        if not plugins:
+            return "**Plugins:** No plugins loaded."
+        lines = [f"**Plugins ({len(plugins)}):**"]
+        for plugin in plugins[:25]:
+            if isinstance(plugin, dict):
+                name = plugin.get("name") or "Unknown"
+                desc = (plugin.get("description") or "").strip().splitlines()[0] if plugin.get("description") else ""
+                lines.append(f"- `{name}`{f' — {desc}' if desc else ''}")
+            else:
+                lines.append(f"- `{plugin}`")
+        if len(plugins) > 25:
+            lines.append(f"- *…and {len(plugins) - 25} more (expand `list_plugins` above for full output).*")
+        return "\n".join(lines)
+
+    return f"```json\n{json.dumps(data, indent=2, ensure_ascii=False)}\n```"
 
 
 class AssistantRuntime:
@@ -162,6 +251,7 @@ class AssistantRuntime:
                 session.title = (action or prompt)[:120]
             if action:
                 output = await run_quick_action(action, mcp_url(), emit, turn_id)
+                await emit("text.delta", {"text": _format_quick_action_response(action, output)})
                 session.history.append(
                     {"role": "user", "content": f"Direct IoTSploit action {action} returned:\n{output}"}
                 )

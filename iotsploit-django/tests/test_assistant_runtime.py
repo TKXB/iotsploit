@@ -684,6 +684,8 @@ def test_read_only_quick_action_runs_without_confirmation(monkeypatch):
         task = runtime.active[str(session.id)]
         await task
         assert any(e["type"] == "tool.result" and e["name"] == "list_devices" for e in events)
+        text_events = [e for e in events if e["type"] == "text.delta"]
+        assert text_events and "No devices found" in text_events[0]["text"]
         assert events[-1]["type"] == "turn.done"
         assert saved and "Direct IoTSploit action list_devices returned:" in saved[-1][-1]["content"]
 
