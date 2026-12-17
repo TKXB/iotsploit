@@ -1,9 +1,10 @@
 """Database access runs off the ASGI event loop."""
 
 from channels.db import database_sync_to_async
-from django.db import transaction
+from django.db import OperationalError, transaction
 from django.db.models import F
 from django.utils import timezone
+import time
 import uuid
 
 from iotsploit_django.adapters.django.assistant import AssistantEvent, AssistantSession
@@ -66,15 +67,23 @@ def has_turn(session_id, turn_id):
 
 @database_sync_to_async
 def append(session_id, turn_id, kind, payload):
-    with transaction.atomic():
-        session = AssistantSession.objects.select_for_update().get(id=session_id)
-        session.next_seq += 1
-        session.save(update_fields=["next_seq"])
-        return event_dict(
-            AssistantEvent.objects.create(
-                session=session, turn_id=turn_id, seq=session.next_seq, type=kind, payload=payload
-            )
-        )
+    for attempt in range(5):
+        try:
+            with transaction.atomic():
+                session = AssistantSession.objects.select_for_update().get(id=session_id)
+                session.next_seq += 1
+                session.save(update_fields=["next_seq"])
+                return event_dict(
+                    AssistantEvent.objects.create(
+                        session=session, turn_id=turn_id, seq=session.next_seq, type=kind, payload=payload
+                    )
+                )
+        except OperationalError as exc:
+            msg = str(exc).lower()
+            if attempt < 4 and ("locked" in msg or "busy" in msg):
+                time.sleep(0.05 * (attempt + 1))
+                continue
+            raise
 
 
 @database_sync_to_async

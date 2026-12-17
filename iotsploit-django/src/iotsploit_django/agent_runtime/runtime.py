@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 from pathlib import Path
 import socket
@@ -10,6 +11,8 @@ import uuid
 from . import agents, store
 from .mcp_policy import mcp_url
 from .providers import api_turn, list_mcp_tool_names, run_quick_action
+
+logger = logging.getLogger(__name__)
 
 QUICK_ACTIONS = (
     {
@@ -278,10 +281,13 @@ class AssistantRuntime:
             if isinstance(exc, ValueError):
                 message = str(exc)
             elif isinstance(exc, asyncio.TimeoutError):
+                logger.warning("Assistant turn timed out (session=%s turn=%s)", session_id, turn_id)
                 message = "Turn timed out after 5 minutes."
             elif action:
+                logger.exception("Assistant quick action failed (session=%s turn=%s action=%s)", session_id, turn_id, action)
                 message = "Quick action failed. Check the MCP connection."
             else:
+                logger.exception("Assistant turn failed (session=%s turn=%s)", session_id, turn_id)
                 message = "Execution failed. Check provider sign-in and model access."
             await emit("turn.error", {"message": message})
         finally:

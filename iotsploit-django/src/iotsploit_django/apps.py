@@ -1,8 +1,18 @@
 from django.apps import AppConfig
+from django.db.backends.signals import connection_created
 import logging
 
 
 logger = logging.getLogger(__name__)
+
+
+def _configure_sqlite_connection(sender, connection, **kwargs):
+    if connection.vendor != "sqlite":
+        return
+    with connection.cursor() as cursor:
+        cursor.execute("PRAGMA journal_mode=WAL;")
+        cursor.execute("PRAGMA synchronous=NORMAL;")
+        cursor.execute("PRAGMA busy_timeout=20000;")
 
 
 class IoTSploitDjangoConfig(AppConfig):
@@ -12,6 +22,10 @@ class IoTSploitDjangoConfig(AppConfig):
     def ready(self):
         from django.conf import settings
 
+        connection_created.connect(
+            _configure_sqlite_connection,
+            dispatch_uid="iotsploit_django_configure_sqlite_wal",
+        )
         logger.info("IoTSploit runtime mode: %s", settings.IOTSPLOIT_RUNTIME)
         # Observation tables live in their own SQLAlchemy metadata, so nothing
         # else creates them. Imported here rather than at module scope because

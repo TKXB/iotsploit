@@ -949,3 +949,86 @@ def test_api_conversation_can_be_created_for_tools_without_a_model_key(monkeypat
     asyncio.run(runtime_module.AssistantRuntime().create("private-client", {"mode": "api"}))
 
     create.assert_awaited_once_with("private-client", mode="api")
+
+
+def test_qoder_stream_tolerates_null_nested_fields(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("IOTSPLOIT_ASSISTANT_STATE_DIR", str(tmp_path / "state"))
+    auth = tmp_path / ".qoder-cn" / ".auth"
+    auth.mkdir(parents=True)
+    (auth / "user").write_text("ok")
+
+    lines = [
+        json.dumps({"type": "system", "subtype": "init", "session_id": "s1",
+                    "tools": ["mcp_call"], "mcp_servers": [{"name": "iotsploit", "status": "connected"}], "plugins": []}),
+        json.dumps({"type": "stream_event", "event": None}),
+        json.dumps({"type": "stream_event", "event": {"delta": None}}),
+        json.dumps({"type": "stream_event", "event": {"delta": {"type": "text_delta", "text": "ok"}}}),
+        json.dumps({"type": "assistant", "message": None}),
+        json.dumps({"type": "assistant", "message": {"content": None}}),
+        json.dumps({"type": "user", "message": {"content": None}}),
+        json.dumps({"type": "result", "is_error": False}),
+    ]
+    payload = ("\n".join(lines) + "\n").encode()
+
+    async def spawn(*args, **kwargs):
+        reader = asyncio.StreamReader()
+        reader.feed_data(payload)
+        reader.feed_eof()
+        err_reader = asyncio.StreamReader()
+        err_reader.feed_eof()
+        stdin = SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock())
+        return SimpleNamespace(
+            stdout=reader, stderr=err_reader, stdin=stdin,
+            returncode=0, wait=AsyncMock(return_value=0),
+        )
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    session = SimpleNamespace(id=uuid.uuid4(), engine="qoderclicn", binary_path="qoderclicn", native_session_id="")
+    emitted = []
+
+    async def emit(kind, data):
+        emitted.append((kind, data))
+
+    asyncio.run(agents.cli_turn(session, "hi", emit))
+    assert emitted == [("text.delta", {"text": "ok"})]
+
+
+def test_store_append_retries_transient_sqlite_lock(db, monkeypatch):
+    from django.db import OperationalError
+
+    session = AssistantSession.objects.create(client_key="lock-test")
+    orig_create = AssistantEvent.objects.create
+    attempts = {"n": 0}
+
+    def flaky_create(*args, **kwargs):
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise OperationalError("database is locked")
+        return orig_create(*args, **kwargs)
+
+    monkeypatch.setattr(AssistantEvent.objects, "create", flaky_create)
+    monkeypatch.setattr(store.time, "sleep", lambda _s: None)
+
+    event = store.append.func(session.id, uuid.uuid4(), "tool.result", {"name": "execute_plugin", "output": "{}"})
+
+    assert attempts["n"] == 3
+    assert event["seq"] == 1
+    assert event["type"] == "tool.result"
+
+
+def test_runtime_logs_unhandled_exception_before_emitting_turn_error(monkeypatch, caplog):
+    runtime = runtime_module.AssistantRuntime()
+    session = SimpleNamespace(
+        id=uuid.uuid4(), mode="local", engine="qoderclicn",
+        binary_path="qoderclicn", title="t", history=[], native_session_id="", config_id=None,
+    )
+    monkeypatch.setattr(store, "save_context", AsyncMock())
+    monkeypatch.setattr(store, "append", AsyncMock(side_effect=lambda sid, tid, kind, payload: {"type": kind, **payload}))
+    monkeypatch.setattr(agents, "cli_turn", AsyncMock(side_effect=RuntimeError("boom-sqlite-lock")))
+
+    with caplog.at_level("ERROR", logger=runtime_module.__name__):
+        asyncio.run(runtime._run(session, str(uuid.uuid4()), "scan", None))
+
+    assert any("Assistant turn failed" in rec.message and "boom-sqlite-lock" in (rec.exc_text or "") for rec in caplog.records)
+

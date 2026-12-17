@@ -387,11 +387,14 @@ async def cli_turn(session, prompt, emit):
                     if qoder:
                         qoder_ready = True
                 if kind == "stream_event":
-                    delta = event.get("event", {}).get("delta", {})
-                    if delta.get("type") == "text_delta":
+                    stream_ev = event.get("event")
+                    delta = stream_ev.get("delta") if isinstance(stream_ev, dict) else None
+                    if isinstance(delta, dict) and delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
                         await emit_text(delta["text"])
                 elif kind == "assistant" and session.engine in {"qoderclicn", "claude"}:
-                    for block in event.get("message", {}).get("content", []):
+                    msg = event.get("message")
+                    blocks = msg.get("content") if isinstance(msg, dict) else None
+                    for block in blocks if isinstance(blocks, list) else ():
                         if not isinstance(block, dict) or block.get("type") != "tool_use":
                             continue
                         call_id = str(block.get("id") or "")
@@ -409,7 +412,9 @@ async def cli_turn(session, prompt, emit):
                             pending_tools[call_id] = target
                             await emit("tool.start", {"name": target, "arguments": arguments, "call_id": call_id})
                 elif kind == "user" and session.engine in {"qoderclicn", "claude"}:
-                    for block in event.get("message", {}).get("content", []):
+                    msg = event.get("message")
+                    blocks = msg.get("content") if isinstance(msg, dict) else None
+                    for block in blocks if isinstance(blocks, list) else ():
                         if not isinstance(block, dict) or block.get("type") != "tool_result":
                             continue
                         call_id = str(block.get("tool_use_id") or "")
@@ -446,14 +451,17 @@ async def cli_turn(session, prompt, emit):
                                 {"name": target, "output": output, "call_id": call_id},
                             )
                 elif kind == "text":
-                    await emit_text(event.get("part", {}).get("text", ""))
+                    part = event.get("part")
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        await emit_text(part["text"])
                 elif kind == "result":
                     if event.get("is_error"):
                         details = event.get("result", event.get("errors", event.get("error", "")))
                         raise ValueError(error_message(details))
                     completed = True
                 elif kind == "step_finish":
-                    completed = event.get("part", {}).get("reason") == "stop"
+                    part = event.get("part")
+                    completed = isinstance(part, dict) and part.get("reason") == "stop"
                 elif kind == "error":
                     raise ValueError(error_message(event.get("error", "")))
             await process.wait()
