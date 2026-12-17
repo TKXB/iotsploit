@@ -1,5 +1,6 @@
 """Provider streaming through the existing encrypted AIModelConfig."""
 
+import asyncio
 from contextlib import asynccontextmanager
 import json
 
@@ -44,10 +45,21 @@ async def _call_mcp_tool(mcp_session, name, arguments, call_id, emit):
     return output, error
 
 
-async def scan_devices(url, emit, call_id):
-    name = "scan_devices"
-    async with streamablehttp_client(url) as (read, write, _), ClientSession(read, write) as session:
-        await session.initialize()
+async def list_mcp_tool_names(url=None, *, timeout=2.0):
+    """Return available MCP tool names, or None if the MCP server is unreachable."""
+    target = url or mcp_url()
+    try:
+        async def _fetch():
+            async with _open_mcp_session(target) as session:
+                return {tool.name for tool in (await session.list_tools()).tools}
+
+        return await asyncio.wait_for(_fetch(), timeout=timeout)
+    except Exception:
+        return None
+
+
+async def run_quick_action(name, url, emit, call_id):
+    async with _open_mcp_session(url) as session:
         if not any(tool.name == name for tool in (await session.list_tools()).tools):
             raise ValueError(f"Unknown or unavailable tool: {name}")
         output, _ = await _call_mcp_tool(session, name, {}, call_id, emit)

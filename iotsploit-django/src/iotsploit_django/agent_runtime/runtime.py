@@ -1,13 +1,145 @@
 """Single-ASGI-process execution owner; no dependency on Channels consumers."""
 
 import asyncio
+import json
 import os
 from pathlib import Path
 import socket
 import uuid
 
 from . import agents, store
-from .providers import api_turn, scan_devices
+from .mcp_policy import mcp_url
+from .providers import api_turn, list_mcp_tool_names, run_quick_action
+
+QUICK_ACTIONS = (
+    {
+        "id": "list_devices",
+        "label": "List devices",
+        "hint": "Registered devices",
+        "icon": "devices",
+        "confirm": False,
+    },
+    {
+        "id": "get_current_target",
+        "label": "Current target",
+        "hint": "Selected target",
+        "icon": "target",
+        "confirm": False,
+    },
+    {
+        "id": "list_plugins",
+        "label": "List plugins",
+        "hint": "Exploits and tools",
+        "icon": "plugins",
+        "confirm": False,
+    },
+    {
+        "id": "system_health",
+        "label": "System health",
+        "hint": "Runtime status",
+        "icon": "health",
+        "confirm": False,
+    },
+    {
+        "id": "scan_devices",
+        "label": "Scan devices",
+        "hint": "Active probe",
+        "icon": "radar",
+        "confirm": True,
+        "confirm_title": "Scan devices?",
+        "confirm_message": "This actively probes devices on the runtime host.",
+        "confirm_label": "Scan",
+    },
+)
+_QUICK_ACTIONS_BY_ID = {item["id"]: item for item in QUICK_ACTIONS}
+
+
+def _format_quick_action_response(action, output):
+    """Turn a quick-action tool output into a readable Markdown reply bubble."""
+    text = (output or "").strip()
+    if not text:
+        return f"`{action}` completed with no output."
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return text
+    if not isinstance(data, dict):
+        return f"```json\n{json.dumps(data, indent=2, ensure_ascii=False)}\n```"
+    if data.get("status") == "error" or data.get("success") is False:
+        message = data.get("message") or data.get("error") or text
+        return f"**{action} failed:** {message}"
+
+    if action == "system_health" and isinstance(data.get("health_report"), dict):
+        report = data["health_report"]
+        summary = report.get("summary") or {}
+        tools = report.get("tools") or {}
+        lines = [
+            f"**System health:** `{report.get('system_health', 'unknown')}` "
+            f"(can operate: `{report.get('can_operate', False)}`)",
+        ]
+        if summary:
+            lines.append(
+                f"- Tools: **{summary.get('available_tools', 0)} / {summary.get('total_tools', 0)}** available "
+                f"({summary.get('missing_tools', 0)} missing, {summary.get('required_missing', 0)} required missing)"
+            )
+        missing = tools.get("missing") or []
+        if missing:
+            lines.append(f"- Missing: {', '.join(f'`{m}`' for m in missing[:10])}")
+        return "\n".join(lines)
+
+    if action in {"list_devices", "scan_devices"} and isinstance(data.get("devices"), list):
+        devices = data["devices"]
+        title = "Device scan" if action == "scan_devices" else "Devices"
+        if not devices:
+            return f"**{title}:** No devices found."
+        lines = [f"**{title} ({len(devices)}):**"]
+        for dev in devices[:20]:
+            if isinstance(dev, dict):
+                name = dev.get("name") or dev.get("device_id") or "Unknown"
+                dev_id = dev.get("device_id") or ""
+                dev_type = dev.get("device_type") or ""
+                driver = dev.get("driver") or ""
+                meta = " · ".join(part for part in (dev_type, driver) if part)
+                id_part = f" (`{dev_id}`)" if dev_id and dev_id != name else ""
+                lines.append(f"- **{name}**{id_part}{f' — {meta}' if meta else ''}")
+            else:
+                lines.append(f"- {dev}")
+        if len(devices) > 20:
+            lines.append(f"- *…and {len(devices) - 20} more (expand `{action}` above for full output).*")
+        return "\n".join(lines)
+
+    if action == "get_current_target":
+        target = data.get("target")
+        if not isinstance(target, dict) or not target:
+            return "**Current target:** None selected."
+        name = target.get("name") or target.get("target_id") or "Unnamed"
+        tid = target.get("target_id") or ""
+        parts = [
+            f"type: `{target['type']}`" if target.get("type") else "",
+            f"status: `{target['status']}`" if target.get("status") else "",
+            f"IP: `{target['ip_address']}`" if target.get("ip_address") else "",
+        ]
+        detail = ", ".join(p for p in parts if p)
+        id_part = f" (`{tid}`)" if tid and tid != name else ""
+        return f"**Current target:** **{name}**{id_part}{f' — {detail}' if detail else ''}"
+
+    if action == "list_plugins" and isinstance(data.get("plugins"), list):
+        plugins = data["plugins"]
+        if not plugins:
+            return "**Plugins:** No plugins loaded."
+        lines = [f"**Plugins ({len(plugins)}):**"]
+        for plugin in plugins[:25]:
+            if isinstance(plugin, dict):
+                name = plugin.get("name") or "Unknown"
+                desc = (plugin.get("description") or "").strip().splitlines()[0] if plugin.get("description") else ""
+                lines.append(f"- `{name}`{f' — {desc}' if desc else ''}")
+            else:
+                lines.append(f"- `{plugin}`")
+        if len(plugins) > 25:
+            lines.append(f"- *…and {len(plugins) - 25} more (expand `list_plugins` above for full output).*")
+        return "\n".join(lines)
+
+    return f"```json\n{json.dumps(data, indent=2, ensure_ascii=False)}\n```"
 
 
 class AssistantRuntime:
@@ -23,12 +155,19 @@ class AssistantRuntime:
     async def discover(self, manual=None, *, refresh=False):
         if not self.discovery or refresh:
             self.discovery = await agents.discover(manual) if self.local_enabled else []
+        available_tools = await list_mcp_tool_names(mcp_url())
+        quick_actions = [
+            dict(item)
+            for item in QUICK_ACTIONS
+            if available_tools is None or item["id"] in available_tools
+        ]
         return {
             "type": "discovery",
             "host": socket.gethostname(),
             "local_enabled": self.local_enabled,
             "agents": self.discovery,
             "configs": await store.configs(),
+            "quick_actions": quick_actions,
         }
 
     async def create(self, client_key, data):
@@ -87,9 +226,10 @@ class AssistantRuntime:
             raise ValueError("Message text must be a string")
         prompt = text.strip()
         if data["type"] == "quick_action.run":
-            if action != "scan_devices":
+            spec = _QUICK_ACTIONS_BY_ID.get(action)
+            if spec is None:
                 raise ValueError("Unknown quick action")
-            if data.get("confirmed") is not True:
+            if spec.get("confirm") and data.get("confirmed") is not True:
                 raise ValueError("Confirm device scanning before running it.")
         elif not prompt or len(prompt) > 32000:
             raise ValueError("Enter a message of 1–32000 characters.")
@@ -110,8 +250,8 @@ class AssistantRuntime:
             if session.title == "New conversation":
                 session.title = (action or prompt)[:120]
             if action:
-                url = os.getenv("IOTSPLOIT_MCP_URL", "http://127.0.0.1:9900/mcp")
-                output = await scan_devices(url, emit, turn_id)
+                output = await run_quick_action(action, mcp_url(), emit, turn_id)
+                await emit("text.delta", {"text": _format_quick_action_response(action, output)})
                 session.history.append(
                     {"role": "user", "content": f"Direct IoTSploit action {action} returned:\n{output}"}
                 )
@@ -140,7 +280,7 @@ class AssistantRuntime:
             elif isinstance(exc, asyncio.TimeoutError):
                 message = "Turn timed out after 5 minutes."
             elif action:
-                message = "Scan failed. Check the MCP connection."
+                message = "Quick action failed. Check the MCP connection."
             else:
                 message = "Execution failed. Check provider sign-in and model access."
             await emit("turn.error", {"message": message})

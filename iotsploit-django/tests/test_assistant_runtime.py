@@ -650,6 +650,68 @@ def test_scan_requires_explicit_confirmation(monkeypatch):
         )
 
 
+def test_discover_advertises_and_filters_quick_actions(monkeypatch):
+    monkeypatch.setattr(agents, "discover", AsyncMock(return_value=[]))
+    monkeypatch.setattr(store, "configs", AsyncMock(return_value=[]))
+    runtime = runtime_module.AssistantRuntime()
+
+    monkeypatch.setattr(
+        runtime_module,
+        "list_mcp_tool_names",
+        AsyncMock(return_value={"list_devices", "system_health", "scan_devices"}),
+    )
+    filtered = asyncio.run(runtime.discover())
+    assert [item["id"] for item in filtered["quick_actions"]] == [
+        "list_devices",
+        "system_health",
+        "scan_devices",
+    ]
+
+    monkeypatch.setattr(runtime_module, "list_mcp_tool_names", AsyncMock(return_value=None))
+    fallback = asyncio.run(runtime.discover())
+    assert [item["id"] for item in fallback["quick_actions"]] == [
+        item["id"] for item in runtime_module.QUICK_ACTIONS
+    ]
+
+
+def test_read_only_quick_action_runs_without_confirmation(monkeypatch):
+    events = []
+    saved = []
+
+    async def fake_append(session_id, turn_id, kind, payload):
+        event = {"session_id": str(session_id), "turn_id": turn_id, "type": kind, **payload}
+        events.append(event)
+        return event
+
+    async def fake_run_quick_action(name, url, emit, call_id):
+        assert name == "list_devices"
+        await emit("tool.start", {"name": name, "arguments": {}, "call_id": call_id})
+        await emit("tool.result", {"name": name, "output": '{"devices": []}', "call_id": call_id})
+        return '{"devices": []}'
+
+    monkeypatch.setattr(store, "has_turn", AsyncMock(return_value=False))
+    monkeypatch.setattr(store, "append", fake_append)
+    monkeypatch.setattr(store, "save_context", AsyncMock(side_effect=lambda s: saved.append(list(s.history))))
+    monkeypatch.setattr(runtime_module, "run_quick_action", fake_run_quick_action)
+
+    async def scenario():
+        runtime = runtime_module.AssistantRuntime()
+        session = SimpleNamespace(id=uuid.uuid4(), title="New conversation", history=[], mode="api")
+        await runtime.start(
+            session,
+            {"type": "quick_action.run", "action": "list_devices", "turn_id": str(uuid.uuid4())},
+        )
+        task = runtime.active[str(session.id)]
+        await task
+        assert any(e["type"] == "tool.result" and e["name"] == "list_devices" for e in events)
+        text_events = [e for e in events if e["type"] == "text.delta"]
+        assert text_events and "No devices found" in text_events[0]["text"]
+        assert events[-1]["type"] == "turn.done"
+        assert saved and "Direct IoTSploit action list_devices returned:" in saved[-1][-1]["content"]
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("status", ["completed", "failed"])
 def test_codex_protocol_resumes_and_never_grants_permissions(status):
     async def scenario():
