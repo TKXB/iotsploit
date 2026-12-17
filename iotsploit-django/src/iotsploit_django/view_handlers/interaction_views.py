@@ -20,12 +20,21 @@ from django.views.decorators.csrf import csrf_exempt
 
 from iotsploit_django.adapters.django.interaction import service
 from iotsploit_django.adapters.django.interaction.models import (
+    ExecutionStatus,
     InputRequest,
     PluginExecution,
     RequestStatus,
 )
 
 logger = logging.getLogger(__name__)
+
+ACTIVE_EXECUTION_STATUSES = (
+    ExecutionStatus.QUEUED,
+    ExecutionStatus.RUNNING,
+    ExecutionStatus.WAITING_INPUT,
+)
+DEFAULT_ACTIVE_LIMIT = 50
+MAX_ACTIVE_LIMIT = 200
 
 
 def _operator(request):
@@ -164,4 +173,62 @@ def list_pending_requests(request):
     return JsonResponse({
         "status": "success",
         "pending": [service.wire_prompt(r) for r in pending],
+    })
+
+
+@csrf_exempt
+def list_active_executions(request):
+    """GET /api/plugin-executions/active/
+
+    Lightweight summary of non-terminal plugin runs (queued, running,
+    waiting_input). Omits result, parameters and target_snapshot; callers
+    fetch full details from GET /api/plugin-executions/<execution_id>/.
+    """
+    if request.method != "GET":
+        return JsonResponse({"status": "error", "message": "Only GET is allowed"},
+                            status=405)
+
+    raw_limit = request.GET.get("limit")
+    if raw_limit is None or raw_limit == "":
+        limit = DEFAULT_ACTIVE_LIMIT
+    else:
+        try:
+            limit = int(raw_limit)
+        except ValueError:
+            return JsonResponse(
+                {"status": "invalid", "errors": "limit must be an integer."},
+                status=400,
+            )
+        if limit < 1:
+            return JsonResponse(
+                {"status": "invalid", "errors": "limit must be >= 1."},
+                status=400,
+            )
+        limit = min(limit, MAX_ACTIVE_LIMIT)
+
+    qs = PluginExecution.objects.filter(
+        status__in=ACTIVE_EXECUTION_STATUSES
+    ).order_by("-created_at")
+    active_count = qs.count()
+    rows = qs.only(
+        "execution_id",
+        "plugin_name",
+        "status",
+        "created_at",
+        "started_at",
+    )[:limit]
+
+    return JsonResponse({
+        "status": "success",
+        "active_count": active_count,
+        "active": [
+            {
+                "execution_id": str(e.execution_id),
+                "plugin_name": e.plugin_name,
+                "status": e.status,
+                "created_at": e.created_at.isoformat() if e.created_at else None,
+                "started_at": e.started_at.isoformat() if e.started_at else None,
+            }
+            for e in rows
+        ],
     })

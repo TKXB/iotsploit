@@ -207,3 +207,54 @@ def test_pending_is_empty_once_answered(client):
     service.record_answer(execution.execution_id, request.request_id, "default")
 
     assert Client().get("/api/plugin-executions/pending/").json()["pending"] == []
+
+
+# ── Active executions summary ────────────────────────────────────────
+
+def test_active_lists_only_non_terminal_runs_with_compact_fields(client):
+    queued = service.create_execution("Queued Scan", parameters={"cidr": "10.0.0.0/24"})
+    running = service.create_execution("Nmap Scan", target={"ip": "10.0.0.2"})
+    service.mark_running(running.execution_id)
+    waiting = service.create_execution("Interactive Demo")
+    a_request(waiting)
+
+    completed = service.create_execution("Done Scan")
+    service.mark_completed(completed.execution_id, {"hosts": ["10.0.0.1"]})
+    failed = service.create_execution("Broken Scan")
+    service.mark_failed(failed.execution_id, "boom")
+    cancelled = service.create_execution("Cancelled Scan")
+    service.cancel_execution(cancelled.execution_id)
+
+    response = client.get("/api/plugin-executions/active/")
+    body = response.json()
+
+    assert response.status_code == 200
+    assert body["status"] == "success"
+    assert body["active_count"] == 3
+    ids = {row["execution_id"] for row in body["active"]}
+    assert ids == {
+        str(queued.execution_id),
+        str(running.execution_id),
+        str(waiting.execution_id),
+    }
+    expected_keys = {"execution_id", "plugin_name", "status", "created_at", "started_at"}
+    for row in body["active"]:
+        assert set(row.keys()) == expected_keys
+
+
+def test_active_respects_limit_and_reports_total_count(client):
+    for i in range(3):
+        service.create_execution(f"Scan {i}")
+
+    response = client.get("/api/plugin-executions/active/?limit=2")
+    body = response.json()
+
+    assert response.status_code == 200
+    assert body["active_count"] == 3
+    assert len(body["active"]) == 2
+
+
+def test_active_rejects_invalid_limit_and_non_get(client):
+    assert client.get("/api/plugin-executions/active/?limit=abc").status_code == 400
+    assert client.get("/api/plugin-executions/active/?limit=0").status_code == 400
+    assert post(client, "/api/plugin-executions/active/", {}).status_code == 405

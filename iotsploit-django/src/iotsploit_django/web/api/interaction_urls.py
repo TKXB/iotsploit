@@ -7,6 +7,11 @@ from iotsploit_django.view_handlers import interaction_views as views
 
 urlpatterns = [
     path(
+        "plugin-executions/active/",
+        views.list_active_executions,
+        name="list_active_plugin_executions",
+    ),
+    path(
         "plugin-executions/pending/",
         views.list_pending_requests,
         name="list_pending_input_requests",
