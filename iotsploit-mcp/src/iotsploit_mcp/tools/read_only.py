@@ -5,7 +5,11 @@ from urllib.parse import quote
 
 from mcp.server.fastmcp import FastMCP
 
-from iotsploit_mcp.adapters.django_http_client import DjangoHttpClient, DjangoHttpError
+from iotsploit_mcp.adapters.django_http_client import (
+    ERROR_PLUGIN_FAILED,
+    DjangoHttpClient,
+    DjangoHttpError,
+)
 from iotsploit_mcp.tools.xlogger_mcp import xlog_mcp
 
 
@@ -27,18 +31,26 @@ def _ok(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _error_payload(code: str, message: str) -> dict[str, Any]:
+    return {
+        "status": "error",
+        "message": message,
+        "error": {
+            "code": code,
+            "message": message,
+        },
+    }
+
+
 def _error(exc: Exception) -> dict[str, Any]:
     if isinstance(exc, DjangoHttpError):
-        payload: dict[str, Any] = {
-            "status": "error",
-            "message": str(exc),
-        }
+        payload = _error_payload(exc.code, str(exc))
         if exc.status_code is not None:
             payload["status_code"] = exc.status_code
         if exc.response_text:
             payload["response_text"] = exc.response_text
         return payload
-    return {"status": "error", "message": str(exc)}
+    return _error_payload(ERROR_PLUGIN_FAILED, str(exc))
 
 
 def _call(name: str, func: Callable[[], dict[str, Any]]) -> dict[str, Any]:
@@ -152,7 +164,7 @@ def register_read_only_tools(
         async def run() -> dict[str, Any]:
             clean_id = (task_id or "").strip()
             if not clean_id:
-                return {"status": "error", "message": "task_id is required"}
+                return _error_payload(ERROR_PLUGIN_FAILED, "task_id is required")
             clamped_wait = max(0.0, min(float(wait_s), _MAX_EXECUTION_WAIT_S))
             path = f"/api/plugin-executions/{quote(clean_id, safe='')}/"
             http_client = client()
@@ -202,7 +214,7 @@ def register_read_only_tools(
                 for plugin in plugins:
                     if isinstance(plugin, dict) and plugin.get("name") == plugin_name:
                         return {"status": "success", "plugin": plugin}
-            return {"status": "error", "message": f"Plugin not found: {plugin_name}"}
+            return _error_payload(ERROR_PLUGIN_FAILED, f"Plugin not found: {plugin_name}")
 
         return _call("describe_plugin", run)
 

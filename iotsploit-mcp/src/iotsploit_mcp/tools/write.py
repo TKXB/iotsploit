@@ -23,7 +23,7 @@ from urllib.parse import quote
 
 from mcp.server.fastmcp import FastMCP
 
-from iotsploit_mcp.adapters.django_http_client import DjangoHttpClient
+from iotsploit_mcp.adapters.django_http_client import ERROR_PLUGIN_FAILED, DjangoHttpClient
 from iotsploit_mcp.tools.read_only import _call
 
 
@@ -185,7 +185,11 @@ def register_write_tools(
         def run() -> dict[str, Any]:
             clean_id = (task_id or "").strip()
             if not clean_id:
-                return {"status": "error", "message": "task_id is required"}
+                return {
+                    "status": "error",
+                    "message": "task_id is required",
+                    "error": {"code": ERROR_PLUGIN_FAILED, "message": "task_id is required"},
+                }
             payload: dict[str, Any] = {}
             if reason:
                 payload["reason"] = reason

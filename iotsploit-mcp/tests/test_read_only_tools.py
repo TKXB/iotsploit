@@ -132,7 +132,11 @@ def test_get_plugin_execution_rejects_blank_task_id():
     body = _payload(call(client, "get_plugin_execution", task_id="   "))
 
     assert client.calls == []
-    assert body == {"status": "error", "message": "task_id is required"}
+    assert body == {
+        "status": "error",
+        "message": "task_id is required",
+        "error": {"code": "PluginFailed", "message": "task_id is required"},
+    }
 
 
 def test_get_plugin_execution_surfaces_404_and_backend_errors():
@@ -150,6 +154,8 @@ def test_get_plugin_execution_surfaces_404_and_backend_errors():
     body_404 = _payload(call(not_found_client, "get_plugin_execution", task_id=task_id))
     assert body_404["status"] == "error"
     assert body_404["status_code"] == 404
+    assert body_404["error"]["code"] == "PluginFailed"
+    assert body_404["error"]["message"] == body_404["message"]
     assert "not_found" in body_404["response_text"]
 
     down_client = FakeClient(
@@ -157,7 +163,27 @@ def test_get_plugin_execution_surfaces_404_and_backend_errors():
     )
     body_err = _payload(call(down_client, "get_plugin_execution", task_id=task_id))
     assert body_err["status"] == "error"
+    assert body_err["error"] == {
+        "code": "BackendUnreachable",
+        "message": "Django API not reachable",
+    }
     assert "not reachable" in body_err["message"]
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_code"),
+    [
+        (DjangoHttpError("timed out after 5.0s (GET /api/system_health/)", code="BackendTimeout"), "BackendTimeout"),
+        (DjangoHttpError("POST /api/x failed: HTTP 409: Already running", status_code=409), "PluginBlocked"),
+    ],
+)
+def test_mcp_tool_error_payload_preserves_error_code_and_message(exc, expected_code):
+    client = FakeClient({"/api/system_health/": exc})
+
+    body = _payload(call(client, "system_health"))
+
+    assert body["status"] == "error"
+    assert body["error"] == {"code": expected_code, "message": str(exc)}
 
 
 def test_system_status_reports_plugin_executions_and_renames_tool_queue():

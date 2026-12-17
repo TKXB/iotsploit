@@ -7,6 +7,35 @@ from typing import Any
 import requests
 
 
+ERROR_BACKEND_UNREACHABLE = "BackendUnreachable"
+ERROR_BACKEND_TIMEOUT = "BackendTimeout"
+ERROR_PLUGIN_FAILED = "PluginFailed"
+ERROR_PLUGIN_BLOCKED = "PluginBlocked"
+
+_BLOCKED_STATUS_CODES = frozenset({403, 409, 423, 429})
+
+
+def _extract_backend_message(resp: Any) -> str | None:
+    try:
+        payload = resp.json()
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    for key in ("message", "detail"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    err = payload.get("error")
+    if isinstance(err, str) and err.strip():
+        return err.strip()
+    if isinstance(err, dict):
+        msg = err.get("message")
+        if isinstance(msg, str) and msg.strip():
+            return msg.strip()
+    return None
+
+
 @dataclass(frozen=True)
 class DjangoHttpApiConfig:
     base_url: str
@@ -15,10 +44,25 @@ class DjangoHttpApiConfig:
 
 
 class DjangoHttpError(RuntimeError):
-    """Raised when the Django API is unreachable or returns a non-2xx response."""
+    """Raised when the Django API is unreachable, times out, or returns a non-2xx response."""
 
-    def __init__(self, message: str, *, status_code: int | None = None, response_text: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        status_code: int | None = None,
+        response_text: str | None = None,
+    ) -> None:
         super().__init__(message)
+        if code is None:
+            if status_code in _BLOCKED_STATUS_CODES:
+                code = ERROR_PLUGIN_BLOCKED
+            elif status_code is not None:
+                code = ERROR_PLUGIN_FAILED
+            else:
+                code = ERROR_BACKEND_UNREACHABLE
+        self.code = code
         self.status_code = status_code
         self.response_text = response_text
 
@@ -102,16 +146,29 @@ class DjangoHttpClient:
             )
         except requests.Timeout as exc:
             raise DjangoHttpError(
-                f"Django API request timed out after {effective_timeout}s ({context} at {self.config.base_url}). {exc}"
+                f"Django API request timed out after {effective_timeout}s ({context} at {self.config.base_url}). {exc}",
+                code=ERROR_BACKEND_TIMEOUT,
+            ) from exc
+        except requests.ConnectionError as exc:
+            raise DjangoHttpError(
+                f"Django API not reachable at {self.config.base_url} ({context}); start the IoTSploit Django backend first. {exc}",
+                code=ERROR_BACKEND_UNREACHABLE,
             ) from exc
         except requests.RequestException as exc:
             raise DjangoHttpError(
-                f"Django API not reachable at {self.config.base_url}; start the IoTSploit Django backend first. {exc}"
+                f"Django API not reachable at {self.config.base_url} ({context}); start the IoTSploit Django backend first. {exc}",
+                code=ERROR_BACKEND_UNREACHABLE,
             ) from exc
 
         if not 200 <= resp.status_code < 300:
+            backend_message = _extract_backend_message(resp)
+            code = ERROR_PLUGIN_BLOCKED if resp.status_code in _BLOCKED_STATUS_CODES else ERROR_PLUGIN_FAILED
+            msg = f"{context} failed: HTTP {resp.status_code}"
+            if backend_message:
+                msg = f"{msg}: {backend_message}"
             raise DjangoHttpError(
-                f"{context} failed: HTTP {resp.status_code}",
+                msg,
+                code=code,
                 status_code=resp.status_code,
                 response_text=resp.text[:1000],
             )
@@ -119,8 +176,15 @@ class DjangoHttpClient:
         try:
             payload = resp.json()
         except ValueError as exc:
-            raise DjangoHttpError(f"{context} returned non-JSON response", response_text=resp.text[:1000]) from exc
+            raise DjangoHttpError(
+                f"{context} returned non-JSON response",
+                code=ERROR_PLUGIN_FAILED,
+                response_text=resp.text[:1000],
+            ) from exc
 
         if not isinstance(payload, dict):
-            raise DjangoHttpError(f"{context} returned unexpected JSON payload: {type(payload).__name__}")
+            raise DjangoHttpError(
+                f"{context} returned unexpected JSON payload: {type(payload).__name__}",
+                code=ERROR_PLUGIN_FAILED,
+            )
         return payload
