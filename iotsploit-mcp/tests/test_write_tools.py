@@ -26,10 +26,18 @@ class FakeClient:
 
     def __init__(self, error: Exception | None = None):
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.timeouts: list[float | None] = []
         self.error = error
 
-    def post(self, path: str, *, json: dict[str, Any] | None = None) -> dict[str, Any]:
+    def post(
+        self,
+        path: str,
+        *,
+        json: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
         self.calls.append((path, json or {}))
+        self.timeouts.append(timeout_s)
         if self.error is not None:
             raise self.error
         return {"status": "success"}
@@ -284,3 +292,31 @@ def test_a_refusal_comes_back_as_a_payload_the_agent_can_read(monkeypatch):
     text = str(result)
     assert "400" in text
     assert "unknown source" in text
+
+
+def test_execute_plugin_and_device_command_use_exec_timeout(monkeypatch):
+    monkeypatch.setenv("IOTSPLOIT_DJANGO_API_EXEC_TIMEOUT_S", "95.0")
+    client = FakeClient()
+
+    call(client, "execute_plugin", plugin_name="ip_scan", parameters={})
+    call(client, "execute_device_command", driver_name="drv_esp32",
+         device_id="esp32_0", command="reset")
+
+    assert client.timeouts == [95.0, 95.0]
+
+
+def test_execute_plugin_background_sets_async_without_mutating_caller(monkeypatch):
+    client = FakeClient()
+    params = {"interface": "wlan1"}
+
+    call(client, "execute_plugin", plugin_name="Nmap LAN & Cross-Subnet Discovery",
+         parameters=params, background=True)
+
+    assert params == {"interface": "wlan1"}
+    assert client.calls[0] == (
+        "/api/execute_plugin/",
+        {
+            "plugin_name": "Nmap LAN & Cross-Subnet Discovery",
+            "parameters": {"interface": "wlan1", "async": True},
+        },
+    )

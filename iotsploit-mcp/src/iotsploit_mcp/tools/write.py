@@ -17,6 +17,7 @@ keeps the two kinds of claim apart by assigning the source itself, so an agent's
 finding is durable without being able to pass for a plugin's measurement.
 """
 
+import os
 from typing import Any, Callable, Optional
 from urllib.parse import quote
 
@@ -24,6 +25,14 @@ from mcp.server.fastmcp import FastMCP
 
 from iotsploit_mcp.adapters.django_http_client import DjangoHttpClient
 from iotsploit_mcp.tools.read_only import _call
+
+
+def _exec_timeout_s(http_client: Any) -> float:
+    config = getattr(http_client, "config", None)
+    configured = getattr(config, "exec_timeout_s", None)
+    if configured is not None:
+        return float(configured)
+    return float(os.getenv("IOTSPLOIT_DJANGO_API_EXEC_TIMEOUT_S", "120.0"))
 
 def register_write_tools(
     mcp: FastMCP,
@@ -119,6 +128,7 @@ def register_write_tools(
         plugin_name: str,
         parameters: Optional[dict[str, Any]] = None,
         target_id: Optional[str] = None,
+        background: bool = False,
     ) -> dict[str, Any]:
         """Execute an enabled exploit plugin against a target.
 
@@ -127,19 +137,30 @@ def register_write_tools(
         which target every other client sees. Omit it to use the current target,
         which is the older behaviour and is kept for existing callers.
 
+        Pass `background=True` to submit a synchronous plugin to the background
+        task runner immediately and return a `task_id` without blocking.
+
         Plugin parameters come from describe_plugin. Execution may interact with
         attached hardware or the target and may return either a synchronous
         result or an asynchronous task identifier.
         """
 
         def run() -> dict[str, Any]:
+            params = dict(parameters or {})
+            if background:
+                params["async"] = True
             payload: dict[str, Any] = {
                 "plugin_name": plugin_name,
-                "parameters": parameters or {},
+                "parameters": params,
             }
             if target_id:
                 payload["target_id"] = target_id
-            return client().post("/api/execute_plugin/", json=payload)
+            http_client = client()
+            return http_client.post(
+                "/api/execute_plugin/",
+                json=payload,
+                timeout_s=_exec_timeout_s(http_client),
+            )
 
         return _call("execute_plugin", run)
 
@@ -161,9 +182,11 @@ def register_write_tools(
         """
 
         def run() -> dict[str, Any]:
-            return client().post(
+            http_client = client()
+            return http_client.post(
                 f"/api/execute_device_command/{quote(driver_name, safe='')}/",
                 json={"command": command, "device_id": device_id, "args": args or {}},
+                timeout_s=_exec_timeout_s(http_client),
             )
 
         return _call("execute_device_command", run)

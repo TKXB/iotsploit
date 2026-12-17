@@ -11,6 +11,7 @@ import requests
 class DjangoHttpApiConfig:
     base_url: str
     timeout_s: float = 5.0
+    exec_timeout_s: float = 120.0
 
 
 class DjangoHttpError(RuntimeError):
@@ -30,6 +31,7 @@ class DjangoHttpClient:
         *,
         base_url: str,
         timeout_s: float = 5.0,
+        exec_timeout_s: float = 120.0,
         session: requests.Session | None = None,
     ) -> None:
         base_url = (base_url or "").strip().rstrip("/")
@@ -38,6 +40,7 @@ class DjangoHttpClient:
         self.config = DjangoHttpApiConfig(
             base_url=base_url,
             timeout_s=float(timeout_s),
+            exec_timeout_s=float(exec_timeout_s),
         )
         self._session = session or requests.Session()
 
@@ -46,6 +49,7 @@ class DjangoHttpClient:
         return DjangoHttpClient(
             base_url=os.getenv("IOTSPLOIT_DJANGO_API_BASE_URL", "http://127.0.0.1:8888"),
             timeout_s=float(os.getenv("IOTSPLOIT_DJANGO_API_TIMEOUT_S", "5.0")),
+            exec_timeout_s=float(os.getenv("IOTSPLOIT_DJANGO_API_EXEC_TIMEOUT_S", "120.0")),
         )
 
     def headers(self, *, json_body: bool = False) -> dict[str, str]:
@@ -58,11 +62,23 @@ class DjangoHttpClient:
         path = path if path.startswith("/") else f"/{path}"
         return f"{self.config.base_url}{path}"
 
-    def get(self, path: str, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        return self._request("GET", path, params=params)
+    def get(
+        self,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        return self._request("GET", path, params=params, timeout_s=timeout_s)
 
-    def post(self, path: str, *, json: dict[str, Any] | None = None) -> dict[str, Any]:
-        return self._request("POST", path, json=json)
+    def post(
+        self,
+        path: str,
+        *,
+        json: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        return self._request("POST", path, json=json, timeout_s=timeout_s)
 
     def _request(
         self,
@@ -71,8 +87,10 @@ class DjangoHttpClient:
         *,
         params: dict[str, Any] | None = None,
         json: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         context = f"{method.upper()} {path}"
+        effective_timeout = self.config.timeout_s if timeout_s is None else float(timeout_s)
         try:
             resp = self._session.request(
                 method=method.upper(),
@@ -80,8 +98,12 @@ class DjangoHttpClient:
                 params=params,
                 json=json,
                 headers=self.headers(json_body=json is not None),
-                timeout=self.config.timeout_s,
+                timeout=effective_timeout,
             )
+        except requests.Timeout as exc:
+            raise DjangoHttpError(
+                f"Django API request timed out after {effective_timeout}s ({context} at {self.config.base_url}). {exc}"
+            ) from exc
         except requests.RequestException as exc:
             raise DjangoHttpError(
                 f"Django API not reachable at {self.config.base_url}; start the IoTSploit Django backend first. {exc}"
