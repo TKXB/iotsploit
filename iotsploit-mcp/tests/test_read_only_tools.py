@@ -8,30 +8,43 @@ as `?source=` would filter for a source named "" and always return nothing.
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 import pytest
 from mcp.server.fastmcp import FastMCP
 
+from iotsploit_mcp.adapters.django_http_client import DjangoHttpError
 from iotsploit_mcp.tools.read_only import register_read_only_tools
 
 pytestmark = pytest.mark.contract
 
 
 class FakeClient:
-    """Records gets and returns an empty result."""
+    """Records gets and returns configured or default results."""
 
-    def __init__(self) -> None:
+    def __init__(self, responses: dict[str, Any] | None = None) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.posts: list[str] = []
+        self.responses = responses or {}
 
     def get(self, path: str, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
         self.calls.append((path, params or {}))
+        if path in self.responses:
+            value = self.responses[path]
+            if isinstance(value, Exception):
+                raise value
+            return value
         return {"status": "success", "observations": []}
 
     def post(self, path: str, *, json: dict[str, Any] | None = None) -> dict[str, Any]:
         self.posts.append(path)
         return {"status": "success"}
+
+
+def _payload(result: Any) -> dict[str, Any]:
+    content = result[0] if isinstance(result, tuple) else result
+    return json.loads(content[0].text)
 
 
 def call(client: FakeClient, tool: str, **kwargs) -> Any:
@@ -91,3 +104,129 @@ def test_device_discovery_uses_authenticated_post_routes(tool: str, arguments: d
     call(client, tool, **arguments)
 
     assert client.posts == [path]
+
+
+def test_get_plugin_execution_returns_execution_state():
+    task_id = "11111111-2222-3333-4444-555555555555"
+    expected = {
+        "execution_id": task_id,
+        "plugin_name": "Nmap LAN & Cross-Subnet Discovery",
+        "status": "completed",
+        "result": {"hosts": ["192.168.1.1"]},
+        "error": None,
+    }
+    client = FakeClient({f"/api/plugin-executions/{task_id}/": expected})
+
+    body = _payload(call(client, "get_plugin_execution", task_id=task_id))
+
+    assert client.calls == [(f"/api/plugin-executions/{task_id}/", {})]
+    assert body == expected
+
+
+def test_get_plugin_execution_rejects_blank_task_id():
+    client = FakeClient()
+
+    body = _payload(call(client, "get_plugin_execution", task_id="   "))
+
+    assert client.calls == []
+    assert body == {"status": "error", "message": "task_id is required"}
+
+
+def test_get_plugin_execution_surfaces_404_and_backend_errors():
+    task_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    not_found_client = FakeClient(
+        {
+            f"/api/plugin-executions/{task_id}/": DjangoHttpError(
+                f"GET /api/plugin-executions/{task_id}/ failed: HTTP 404",
+                status_code=404,
+                response_text='{"status": "not_found"}',
+            )
+        }
+    )
+
+    body_404 = _payload(call(not_found_client, "get_plugin_execution", task_id=task_id))
+    assert body_404["status"] == "error"
+    assert body_404["status_code"] == 404
+    assert "not_found" in body_404["response_text"]
+
+    down_client = FakeClient(
+        {f"/api/plugin-executions/{task_id}/": DjangoHttpError("Django API not reachable")}
+    )
+    body_err = _payload(call(down_client, "get_plugin_execution", task_id=task_id))
+    assert body_err["status"] == "error"
+    assert "not reachable" in body_err["message"]
+
+
+def test_system_status_reports_plugin_executions_and_renames_tool_queue():
+    client = FakeClient(
+        {
+            "/api/system_health/": {
+                "status": "success",
+                "health_report": {
+                    "system_health": "healthy",
+                    "queue_status": {"total_tasks": 0, "running_tasks": 0},
+                },
+            },
+            "/api/plugin-executions/active/": {
+                "status": "success",
+                "active_count": 1,
+                "active": [
+                    {
+                        "execution_id": "11111111-2222-3333-4444-555555555555",
+                        "plugin_name": "Nmap LAN & Cross-Subnet Discovery",
+                        "status": "running",
+                        "created_at": "2026-12-17T05:00:00Z",
+                        "started_at": "2026-12-17T05:00:01Z",
+                    }
+                ],
+            },
+            "/api/plugin-executions/pending/": {
+                "status": "success",
+                "pending": [],
+            },
+        }
+    )
+
+    body = _payload(call(client, "system_status"))
+
+    assert body["status"] == "success"
+    report = body["django"]["health_report"]
+    assert "queue_status" not in report
+    assert report["tool_queue"] == {"total_tasks": 0, "running_tasks": 0}
+    assert body["plugin_executions"] == {
+        "active_count": 1,
+        "active": [
+            {
+                "execution_id": "11111111-2222-3333-4444-555555555555",
+                "plugin_name": "Nmap LAN & Cross-Subnet Discovery",
+                "status": "running",
+                "created_at": "2026-12-17T05:00:00Z",
+                "started_at": "2026-12-17T05:00:01Z",
+            }
+        ],
+        "pending_inputs": [],
+        "pending_input_count": 0,
+    }
+
+
+def test_system_status_falls_back_when_active_endpoint_is_unavailable():
+    client = FakeClient(
+        {
+            "/api/system_health/": {"status": "success", "health_report": {}},
+            "/api/plugin-executions/active/": DjangoHttpError("HTTP 404", status_code=404),
+            "/api/plugin-executions/pending/": {
+                "status": "success",
+                "pending": [{"execution_id": "e1", "request_id": "r1"}],
+            },
+        }
+    )
+
+    body = _payload(call(client, "system_status"))
+
+    assert body["status"] == "success"
+    assert body["plugin_executions"] == {
+        "active_count": None,
+        "active": [],
+        "pending_inputs": [{"execution_id": "e1", "request_id": "r1"}],
+        "pending_input_count": 1,
+    }

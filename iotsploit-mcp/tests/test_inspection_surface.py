@@ -17,9 +17,18 @@ def test_inspection_tools_do_not_register_scan():
 
         tools = {tool.name for tool in await server.list_tools()}
 
-        assert {"list_devices", "get_current_target", "list_plugins", "system_health"} <= tools
+        assert {
+            "list_devices",
+            "get_current_target",
+            "list_plugins",
+            "system_health",
+            "get_plugin_execution",
+        } <= tools
         assert "scan_devices" not in tools
+        assert "cancel_plugin_execution" not in tools
         with pytest.raises(Exception, match="Unknown tool"):
             await server.call_tool("scan_devices", {})
+        with pytest.raises(Exception, match="Unknown tool"):
+            await server.call_tool("cancel_plugin_execution", {"task_id": "abc"})
 
     asyncio.run(scenario())

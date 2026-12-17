@@ -54,17 +54,74 @@ def register_read_only_tools(
 
     @mcp.tool()
     def system_status() -> dict[str, Any]:
-        """Return MCP and Django backend status using the Django HTTP API as SSOT."""
+        """Return MCP and Django backend status, including active plugin executions.
+
+        Distinguishes the host tool queue (`django.health_report.tool_queue`) from
+        async/interactive plugin runs (`plugin_executions`).
+        """
 
         def run() -> dict[str, Any]:
-            health = client().get("/api/system_health/")
+            http_client = client()
+            health = http_client.get("/api/system_health/")
+            django_payload = dict(health)
+            health_report = django_payload.get("health_report")
+            if isinstance(health_report, dict) and "queue_status" in health_report:
+                report_copy = dict(health_report)
+                report_copy["tool_queue"] = report_copy.pop("queue_status")
+                django_payload["health_report"] = report_copy
+
+            active_count: int | None = None
+            active_runs: list[dict[str, Any]] = []
+            try:
+                active_payload = http_client.get("/api/plugin-executions/active/")
+                raw_active = active_payload.get("active", [])
+                if isinstance(raw_active, list):
+                    active_runs = raw_active
+                raw_count = active_payload.get("active_count")
+                active_count = int(raw_count) if isinstance(raw_count, int) else len(active_runs)
+            except Exception as exc:
+                logger.warning("Failed to fetch active plugin executions: %s", exc)
+
+            pending_inputs: list[dict[str, Any]] = []
+            try:
+                pending_payload = http_client.get("/api/plugin-executions/pending/")
+                raw_pending = pending_payload.get("pending", [])
+                if isinstance(raw_pending, list):
+                    pending_inputs = raw_pending
+            except Exception as exc:
+                logger.warning("Failed to fetch pending plugin input requests: %s", exc)
+
             return {
                 "status": health.get("status", "success"),
                 "mcp": {"transport": "streamable-http", "mode": "read-only" if read_only else "read-write"},
-                "django": health,
+                "django": django_payload,
+                "plugin_executions": {
+                    "active_count": active_count,
+                    "active": active_runs,
+                    "pending_inputs": pending_inputs,
+                    "pending_input_count": len(pending_inputs),
+                },
             }
 
         return _call("system_status", run)
+
+    @mcp.tool()
+    def get_plugin_execution(task_id: str) -> dict[str, Any]:
+        """Return status, timestamps, result, error and prompt state for one plugin execution.
+
+        Pass the `task_id` (or `execution_id`) returned by `execute_plugin` when
+        `execution_type` is `"async"` or `"interactive"`.
+        Status values: `queued`, `running`, `waiting_input` (non-terminal), or
+        `completed`, `failed`, `cancelled`, `expired` (terminal).
+        """
+
+        def run() -> dict[str, Any]:
+            clean_id = (task_id or "").strip()
+            if not clean_id:
+                return {"status": "error", "message": "task_id is required"}
+            return client().get(f"/api/plugin-executions/{quote(clean_id, safe='')}/")
+
+        return _call("get_plugin_execution", run)
 
     @mcp.tool()
     def system_health() -> dict[str, Any]:

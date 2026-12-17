@@ -56,13 +56,14 @@ def call(client: FakeClient, tool: str, **kwargs) -> Any:
     return asyncio.run(mcp.call_tool(tool, kwargs))
 
 
-def test_the_write_surface_is_exactly_these_seven(monkeypatch):
+def test_the_write_surface_is_exactly_these_eight(monkeypatch):
     """Deletion is absent on purpose. It is the one that is not recoverable."""
     assert set(tools(FakeClient())) == {
         "create_target",
         "edit_target",
         "select_target",
         "execute_plugin",
+        "cancel_plugin_execution",
         "execute_device_command",
         "set_driver_enabled",
         "record_observations",
@@ -320,3 +321,57 @@ def test_execute_plugin_background_sets_async_without_mutating_caller(monkeypatc
             "parameters": {"interface": "wlan1", "async": True},
         },
     )
+
+
+def test_execute_plugin_docstring_guides_async_polling():
+    doc = tools(FakeClient())["execute_plugin"].description or ""
+    assert "get_plugin_execution" in doc
+    assert "cancel_plugin_execution" in doc
+    assert "completed" in doc
+
+
+def test_cancel_plugin_execution_posts_to_cancel_route():
+    client = FakeClient()
+    task_id = "11111111-2222-3333-4444-555555555555"
+
+    call(client, "cancel_plugin_execution", task_id=task_id)
+    call(client, "cancel_plugin_execution", task_id=task_id, reason="operator_stop")
+
+    assert client.calls == [
+        (f"/api/plugin-executions/{task_id}/cancel/", {}),
+        (f"/api/plugin-executions/{task_id}/cancel/", {"reason": "operator_stop"}),
+    ]
+
+
+def test_cancel_plugin_execution_rejects_blank_task_id():
+    client = FakeClient()
+
+    result = call(client, "cancel_plugin_execution", task_id=" ")
+
+    assert client.calls == []
+    assert "task_id is required" in str(result)
+
+
+@pytest.mark.parametrize("status_code", [404, 409])
+def test_cancel_plugin_execution_returns_error_payload_on_404_or_409(status_code):
+    client = FakeClient(
+        error=DjangoHttpError(
+            f"POST /api/plugin-executions/id/cancel/ failed: HTTP {status_code}",
+            status_code=status_code,
+            response_text='{"status": "conflict"}' if status_code == 409 else '{"status": "not_found"}',
+        )
+    )
+
+    result = call(client, "cancel_plugin_execution", task_id="11111111-2222-3333-4444-555555555555")
+
+    text = str(result)
+    assert str(status_code) in text
+    assert "error" in text
+
+
+def test_cancel_plugin_execution_returns_error_payload_on_backend_error():
+    client = FakeClient(error=DjangoHttpError("Django API not reachable"))
+
+    result = call(client, "cancel_plugin_execution", task_id="11111111-2222-3333-4444-555555555555")
+
+    assert "not reachable" in str(result)

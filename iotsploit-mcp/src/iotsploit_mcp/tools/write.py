@@ -140,6 +140,12 @@ def register_write_tools(
         Pass `background=True` to submit a synchronous plugin to the background
         task runner immediately and return a `task_id` without blocking.
 
+        If the response has `execution_type` `"async"` (or `"interactive"`),
+        follow progress by calling `get_plugin_execution(task_id)` every 5-10
+        seconds until `status` reaches a terminal state (`completed`, `failed`,
+        `cancelled`, or `expired`). Use `cancel_plugin_execution(task_id)` to
+        stop an in-flight run.
+
         Plugin parameters come from describe_plugin. Execution may interact with
         attached hardware or the target and may return either a synchronous
         result or an asynchronous task identifier.
@@ -163,6 +169,29 @@ def register_write_tools(
             )
 
         return _call("execute_plugin", run)
+
+    @mcp.tool()
+    def cancel_plugin_execution(task_id: str, reason: str = "") -> dict[str, Any]:
+        """Request cancellation of a queued, running, or waiting plugin execution.
+
+        Pass the `task_id` (or `execution_id`) returned by `execute_plugin`.
+        Returns `{"status": "cancelling"}` on success, or an error payload with
+        `status_code: 404` (unknown id) or `status_code: 409` (already finished).
+        """
+
+        def run() -> dict[str, Any]:
+            clean_id = (task_id or "").strip()
+            if not clean_id:
+                return {"status": "error", "message": "task_id is required"}
+            payload: dict[str, Any] = {}
+            if reason:
+                payload["reason"] = reason
+            return client().post(
+                f"/api/plugin-executions/{quote(clean_id, safe='')}/cancel/",
+                json=payload,
+            )
+
+        return _call("cancel_plugin_execution", run)
 
     @mcp.tool()
     def execute_device_command(
