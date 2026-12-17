@@ -10,6 +10,7 @@ raises tells the agent nothing it can act on.
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 import pytest
@@ -24,10 +25,11 @@ pytestmark = pytest.mark.contract
 class FakeClient:
     """Records posts. Raises whatever it was told to, like the real one does."""
 
-    def __init__(self, error: Exception | None = None):
+    def __init__(self, error: Exception | None = None, response: dict[str, Any] | None = None):
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.timeouts: list[float | None] = []
         self.error = error
+        self.response = response
 
     def post(
         self,
@@ -40,7 +42,18 @@ class FakeClient:
         self.timeouts.append(timeout_s)
         if self.error is not None:
             raise self.error
-        return {"status": "success"}
+        return self.response if self.response is not None else {"status": "success"}
+
+
+def _payload(result: Any) -> dict[str, Any]:
+    if isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], dict):
+        return result[1]
+    if isinstance(result, list) and result:
+        first = result[0]
+        text = getattr(first, "text", None)
+        if isinstance(text, str):
+            return json.loads(text)
+    raise AssertionError(f"Unexpected MCP call_tool result: {result!r}")
 
 
 def tools(client: FakeClient) -> dict[str, Any]:
@@ -56,7 +69,7 @@ def call(client: FakeClient, tool: str, **kwargs) -> Any:
     return asyncio.run(mcp.call_tool(tool, kwargs))
 
 
-def test_the_write_surface_is_exactly_these_eight(monkeypatch):
+def test_the_write_surface_is_exactly_these_nine(monkeypatch):
     """Deletion is absent on purpose. It is the one that is not recoverable."""
     assert set(tools(FakeClient())) == {
         "create_target",
@@ -64,6 +77,7 @@ def test_the_write_surface_is_exactly_these_eight(monkeypatch):
         "select_target",
         "execute_plugin",
         "cancel_plugin_execution",
+        "answer_plugin_input",
         "execute_device_command",
         "set_driver_enabled",
         "record_observations",
@@ -327,6 +341,8 @@ def test_execute_plugin_docstring_guides_async_polling():
     doc = tools(FakeClient())["execute_plugin"].description or ""
     assert "get_plugin_execution" in doc
     assert "cancel_plugin_execution" in doc
+    assert "answer_plugin_input" in doc
+    assert "waiting_input" in doc
     assert "completed" in doc
 
 
@@ -375,3 +391,127 @@ def test_cancel_plugin_execution_returns_error_payload_on_backend_error():
     result = call(client, "cancel_plugin_execution", task_id="11111111-2222-3333-4444-555555555555")
 
     assert "not reachable" in str(result)
+
+
+def test_answer_plugin_input_docstring_requires_user_choice():
+    doc = tools(FakeClient())["answer_plugin_input"].description or ""
+    assert "waiting_input" in doc
+    assert "never pick" in doc.lower()
+    assert "get_plugin_execution" in doc
+
+
+@pytest.mark.parametrize("value", ["default", True, 42])
+def test_answer_plugin_input_posts_value_and_returns_accepted(value):
+    client = FakeClient(response={"status": "accepted"})
+    task_id = "11111111-2222-3333-4444-555555555555"
+    request_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+    body = _payload(
+        call(
+            client,
+            "answer_plugin_input",
+            task_id=task_id,
+            request_id=request_id,
+            value=value,
+        )
+    )
+
+    assert body == {"status": "accepted"}
+    assert client.calls == [
+        (f"/api/plugin-executions/{task_id}/inputs/{request_id}/answer/", {"value": value}),
+    ]
+
+
+def test_answer_plugin_input_returns_invalid_on_400():
+    client = FakeClient(
+        error=DjangoHttpError(
+            "POST /api/plugin-executions/e1/inputs/r1/answer/ failed: HTTP 400",
+            status_code=400,
+            response_text='{"status": "invalid", "errors": "Choice \'bogus\' is not one of the allowed options."}',
+        )
+    )
+
+    body = _payload(
+        call(client, "answer_plugin_input", task_id="e1", request_id="r1", value="bogus")
+    )
+
+    assert body == {
+        "status": "invalid",
+        "errors": "Choice 'bogus' is not one of the allowed options.",
+    }
+
+
+def test_answer_plugin_input_returns_not_found_on_404():
+    client = FakeClient(
+        error=DjangoHttpError(
+            "POST /api/plugin-executions/missing/inputs/r1/answer/ failed: HTTP 404",
+            status_code=404,
+            response_text='{"status": "not_found"}',
+        )
+    )
+
+    body = _payload(
+        call(client, "answer_plugin_input", task_id="missing", request_id="r1", value="default")
+    )
+
+    assert body == {"status": "not_found"}
+
+
+@pytest.mark.parametrize("reason", ["already_answered", "expired"])
+def test_answer_plugin_input_returns_conflict_on_409(reason):
+    client = FakeClient(
+        error=DjangoHttpError(
+            "POST /api/plugin-executions/e1/inputs/r1/answer/ failed: HTTP 409",
+            status_code=409,
+            response_text=json.dumps({"status": "conflict", "reason": reason}),
+        )
+    )
+
+    body = _payload(
+        call(client, "answer_plugin_input", task_id="e1", request_id="r1", value="default")
+    )
+
+    assert body == {"status": "conflict", "reason": reason}
+
+
+@pytest.mark.parametrize(
+    ("task_id", "request_id", "expected_msg"),
+    [
+        (" ", "r1", "task_id is required"),
+        ("e1", " ", "request_id is required"),
+    ],
+)
+def test_answer_plugin_input_rejects_blank_ids(task_id, request_id, expected_msg):
+    client = FakeClient()
+
+    body = _payload(
+        call(client, "answer_plugin_input", task_id=task_id, request_id=request_id, value="default")
+    )
+
+    assert client.calls == []
+    assert body == {"status": "invalid", "errors": expected_msg}
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_code"),
+    [
+        (DjangoHttpError("Django API not reachable"), "BackendUnreachable"),
+        (
+            DjangoHttpError(
+                "POST /api/plugin-executions/e1/inputs/r1/answer/ failed: HTTP 500",
+                status_code=500,
+                response_text="Internal Server Error",
+            ),
+            "PluginFailed",
+        ),
+    ],
+)
+def test_answer_plugin_input_returns_error_payload_on_backend_error_or_500(exc, expected_code):
+    client = FakeClient(error=exc)
+
+    body = _payload(
+        call(client, "answer_plugin_input", task_id="e1", request_id="r1", value="default")
+    )
+
+    assert body["status"] == "error"
+    assert body["error"]["code"] == expected_code

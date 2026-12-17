@@ -15,16 +15,27 @@ from iotsploit_mcp.tools.xlogger_mcp import xlog_mcp
 
 logger = xlog_mcp.get_logger("iotsploit_mcp.tools.read_only")
 
-_EXECUTION_STOP_WAIT_STATUSES = frozenset({
+_EXECUTION_TERMINAL_STATUSES = frozenset({
     "completed",
     "failed",
     "cancelled",
     "expired",
-    "waiting_input",
 })
 _DEFAULT_EXECUTION_WAIT_S = 20.0
 _MAX_EXECUTION_WAIT_S = 60.0
 _EXECUTION_POLL_INTERVAL_S = 1.0
+
+
+def _should_stop_waiting(payload: dict[str, Any]) -> bool:
+    status = payload.get("status")
+    if status in _EXECUTION_TERMINAL_STATUSES:
+        return True
+    # Right after answer_plugin_input is accepted, the prompt is already
+    # marked answered (pending_request is None) while execution.status stays
+    # waiting_input briefly until the worker resumes. Keep waiting in that window.
+    if status == "waiting_input":
+        return payload.get("pending_request") is not None
+    return False
 
 
 def _ok(payload: dict[str, Any]) -> dict[str, Any]:
@@ -156,9 +167,14 @@ def register_read_only_tools(
 
         `wait_s` (default 20, clamped to 0..60) waits server-side until the run
         reaches a terminal state or `waiting_input`, or until `wait_s` seconds
-        elapse. Pass `wait_s=0` for an immediate snapshot. Call this tool at
-        most 3 times for the same `task_id` in one turn; if still running after
-        waiting, report the `task_id` and status to the user and stop polling.
+        elapse. Pass `wait_s=0` for an immediate snapshot. If `status` is
+        `"waiting_input"`, show the user `pending_request`'s `title` and
+        choices, ask them to reply (never pick an answer yourself), call
+        `answer_plugin_input(task_id, request_id, value)` with their reply,
+        then call `get_plugin_execution(task_id, wait_s=...)` again. Call this
+        tool at most 3 times for the same `task_id` in one turn; if still
+        running after waiting, report the `task_id` and status to the user and
+        stop polling.
         """
 
         async def run() -> dict[str, Any]:
@@ -169,7 +185,7 @@ def register_read_only_tools(
             path = f"/api/plugin-executions/{quote(clean_id, safe='')}/"
             http_client = client()
             payload = http_client.get(path)
-            if clamped_wait <= 0.0 or payload.get("status") in _EXECUTION_STOP_WAIT_STATUSES:
+            if clamped_wait <= 0.0 or _should_stop_waiting(payload):
                 return payload
             deadline = time.monotonic() + clamped_wait
             while True:
@@ -178,7 +194,7 @@ def register_read_only_tools(
                     return payload
                 await asyncio.sleep(min(_EXECUTION_POLL_INTERVAL_S, remaining))
                 payload = http_client.get(path)
-                if payload.get("status") in _EXECUTION_STOP_WAIT_STATUSES:
+                if _should_stop_waiting(payload):
                     return payload
 
         return await _acall("get_plugin_execution", run)

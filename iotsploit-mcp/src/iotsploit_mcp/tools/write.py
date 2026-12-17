@@ -17,14 +17,34 @@ keeps the two kinds of claim apart by assigning the source itself, so an agent's
 finding is durable without being able to pass for a plugin's measurement.
 """
 
+import json
 import os
 from typing import Any, Callable, Optional
 from urllib.parse import quote
 
 from mcp.server.fastmcp import FastMCP
 
-from iotsploit_mcp.adapters.django_http_client import ERROR_PLUGIN_FAILED, DjangoHttpClient
+from iotsploit_mcp.adapters.django_http_client import (
+    ERROR_PLUGIN_FAILED,
+    DjangoHttpClient,
+    DjangoHttpError,
+)
 from iotsploit_mcp.tools.read_only import _call
+
+
+_ANSWER_DOMAIN_STATUSES = frozenset({"invalid", "not_found", "conflict"})
+
+
+def _parse_answer_error_response(exc: DjangoHttpError) -> dict[str, Any] | None:
+    if exc.status_code not in (400, 404, 409) or not exc.response_text:
+        return None
+    try:
+        parsed = json.loads(exc.response_text)
+    except (ValueError, TypeError):
+        return None
+    if isinstance(parsed, dict) and parsed.get("status") in _ANSWER_DOMAIN_STATUSES:
+        return parsed
+    return None
 
 
 def _exec_timeout_s(http_client: Any) -> float:
@@ -144,9 +164,14 @@ def register_write_tools(
         follow progress by calling `get_plugin_execution(task_id, wait_s=30)`
         (waits server-side up to 60 seconds) until `status` reaches a terminal
         state (`completed`, `failed`, `cancelled`, or `expired`) or
-        `waiting_input`. Call `get_plugin_execution` at most 3 times for the
-        same `task_id` in one turn; if still running after waiting, report the
-        `task_id` and current status to the user and stop polling. Use
+        `waiting_input`. If `status` is `"waiting_input"`, show the user
+        `pending_request`'s `title` and choices, ask them for a reply (never
+        pick an answer yourself), call `answer_plugin_input(task_id,
+        request_id, value)` with the value they give, then call
+        `get_plugin_execution(task_id, wait_s=30)` again. Call
+        `get_plugin_execution` at most 3 times for the same `task_id` in one
+        turn; if still running after waiting, report the `task_id` and current
+        status to the user and stop polling. Use
         `cancel_plugin_execution(task_id)` to stop an in-flight run.
 
         Plugin parameters come from describe_plugin. Execution may interact with
@@ -199,6 +224,54 @@ def register_write_tools(
             )
 
         return _call("cancel_plugin_execution", run)
+
+    @mcp.tool()
+    def answer_plugin_input(
+        task_id: str,
+        request_id: str,
+        value: Any,
+    ) -> dict[str, Any]:
+        """Submit the user's answer to a pending interactive plugin prompt.
+
+        Use ONLY when `get_plugin_execution` reports `status == "waiting_input"`
+        with a `pending_request`. First show the user the prompt's `title`,
+        `description`, `validation` choices, and `default` (if any), and ask
+        them what to choose. Submit ONLY the value the user explicitly
+        provides; never pick or guess an answer on your own.
+
+        Pass `task_id` (the execution id), `request_id` (from
+        `pending_request.request_id`), and `value` (the user's chosen value).
+
+        Returns:
+        - `{"status": "accepted"}` — answer recorded; call
+          `get_plugin_execution(task_id, wait_s=30)` again to follow the run.
+        - `{"status": "not_found"}` — unknown `task_id` or `request_id`.
+        - `{"status": "invalid", "errors": ...}` — value failed validation
+          (for example, invalid choice); show the error and ask the user again.
+        - `{"status": "conflict", "reason": ...}` — prompt is already closed
+          (`already_answered`, `expired`, `cancelled`, or `closed`).
+        """
+
+        def run() -> dict[str, Any]:
+            clean_task_id = (task_id or "").strip()
+            if not clean_task_id:
+                return {"status": "invalid", "errors": "task_id is required"}
+            clean_request_id = (request_id or "").strip()
+            if not clean_request_id:
+                return {"status": "invalid", "errors": "request_id is required"}
+            try:
+                return client().post(
+                    f"/api/plugin-executions/{quote(clean_task_id, safe='')}"
+                    f"/inputs/{quote(clean_request_id, safe='')}/answer/",
+                    json={"value": value},
+                )
+            except DjangoHttpError as exc:
+                parsed = _parse_answer_error_response(exc)
+                if parsed is not None:
+                    return parsed
+                raise
+
+        return _call("answer_plugin_input", run)
 
     @mcp.tool()
     def execute_device_command(

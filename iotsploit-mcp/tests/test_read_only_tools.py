@@ -291,12 +291,16 @@ def test_get_plugin_execution_waits_until_stop_status(monkeypatch, terminal_stat
     monkeypatch.setattr(read_only_mod.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(read_only_mod.asyncio, "sleep", fake_sleep)
 
+    final_payload: dict[str, Any] = {"execution_id": task_id, "status": terminal_status}
+    if terminal_status == "waiting_input":
+        final_payload["pending_request"] = {"request_id": "req-1", "title": "Choose"}
+
     client = FakeClient(
         {
             f"/api/plugin-executions/{task_id}/": [
                 {"execution_id": task_id, "status": "queued"},
                 {"execution_id": task_id, "status": "running"},
-                {"execution_id": task_id, "status": terminal_status},
+                final_payload,
             ]
         }
     )
@@ -306,6 +310,34 @@ def test_get_plugin_execution_waits_until_stop_status(monkeypatch, terminal_stat
     assert body["status"] == terminal_status
     assert len(client.calls) == 3
     assert sleeps == [1.0, 1.0]
+
+
+def test_get_plugin_execution_keeps_waiting_when_waiting_input_has_no_pending_request(monkeypatch):
+    task_id = "11111111-2222-3333-4444-555555555555"
+    now = [100.0]
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        now[0] += delay
+
+    monkeypatch.setattr(read_only_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(read_only_mod.asyncio, "sleep", fake_sleep)
+
+    client = FakeClient(
+        {
+            f"/api/plugin-executions/{task_id}/": [
+                {"execution_id": task_id, "status": "waiting_input", "pending_request": None},
+                {"execution_id": task_id, "status": "completed", "pending_request": None, "result": {"ok": True}},
+            ]
+        }
+    )
+
+    body = _payload(call(client, "get_plugin_execution", task_id=task_id, wait_s=10))
+
+    assert body["status"] == "completed"
+    assert len(client.calls) == 2
+    assert sleeps == [1.0]
 
 
 def test_get_plugin_execution_stops_at_wait_deadline_and_clamps_max(monkeypatch):
@@ -327,3 +359,13 @@ def test_get_plugin_execution_stops_at_wait_deadline_and_clamps_max(monkeypatch)
     assert body["status"] == "running"
     assert sum(sleeps) == pytest.approx(60.0)
     assert len(client.calls) == 61
+
+
+def test_get_plugin_execution_docstring_guides_waiting_input_answer():
+    mcp = FastMCP("test")
+    register_read_only_tools(mcp, client_factory=lambda: FakeClient({}))
+    tool_map = {t.name: t for t in asyncio.run(mcp.list_tools())}
+    doc = tool_map["get_plugin_execution"].description or ""
+    assert "waiting_input" in doc
+    assert "answer_plugin_input" in doc
+    assert "never pick" in doc.lower()
