@@ -141,10 +141,13 @@ def register_write_tools(
         task runner immediately and return a `task_id` without blocking.
 
         If the response has `execution_type` `"async"` (or `"interactive"`),
-        follow progress by calling `get_plugin_execution(task_id)` every 5-10
-        seconds until `status` reaches a terminal state (`completed`, `failed`,
-        `cancelled`, or `expired`). Use `cancel_plugin_execution(task_id)` to
-        stop an in-flight run.
+        follow progress by calling `get_plugin_execution(task_id, wait_s=30)`
+        (waits server-side up to 60 seconds) until `status` reaches a terminal
+        state (`completed`, `failed`, `cancelled`, or `expired`) or
+        `waiting_input`. Call `get_plugin_execution` at most 3 times for the
+        same `task_id` in one turn; if still running after waiting, report the
+        `task_id` and current status to the user and stop polling. Use
+        `cancel_plugin_execution(task_id)` to stop an in-flight run.
 
         Plugin parameters come from describe_plugin. Execution may interact with
         attached hardware or the target and may return either a synchronous

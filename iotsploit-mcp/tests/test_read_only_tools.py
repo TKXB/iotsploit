@@ -15,6 +15,7 @@ import pytest
 from mcp.server.fastmcp import FastMCP
 
 from iotsploit_mcp.adapters.django_http_client import DjangoHttpError
+from iotsploit_mcp.tools import read_only as read_only_mod
 from iotsploit_mcp.tools.read_only import register_read_only_tools
 
 pytestmark = pytest.mark.contract
@@ -32,6 +33,8 @@ class FakeClient:
         self.calls.append((path, params or {}))
         if path in self.responses:
             value = self.responses[path]
+            if isinstance(value, list):
+                value = value.pop(0) if len(value) > 1 else value[0]
             if isinstance(value, Exception):
                 raise value
             return value
@@ -230,3 +233,71 @@ def test_system_status_falls_back_when_active_endpoint_is_unavailable():
         "pending_inputs": [{"execution_id": "e1", "request_id": "r1"}],
         "pending_input_count": 1,
     }
+
+
+def test_get_plugin_execution_wait_zero_returns_immediately(monkeypatch):
+    task_id = "11111111-2222-3333-4444-555555555555"
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(read_only_mod.asyncio, "sleep", fake_sleep)
+    client = FakeClient({f"/api/plugin-executions/{task_id}/": {"execution_id": task_id, "status": "running"}})
+
+    body = _payload(call(client, "get_plugin_execution", task_id=task_id, wait_s=0))
+
+    assert body["status"] == "running"
+    assert len(client.calls) == 1
+    assert sleeps == []
+
+
+@pytest.mark.parametrize("terminal_status", ["completed", "failed", "waiting_input"])
+def test_get_plugin_execution_waits_until_stop_status(monkeypatch, terminal_status):
+    task_id = "11111111-2222-3333-4444-555555555555"
+    now = [100.0]
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        now[0] += delay
+
+    monkeypatch.setattr(read_only_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(read_only_mod.asyncio, "sleep", fake_sleep)
+
+    client = FakeClient(
+        {
+            f"/api/plugin-executions/{task_id}/": [
+                {"execution_id": task_id, "status": "queued"},
+                {"execution_id": task_id, "status": "running"},
+                {"execution_id": task_id, "status": terminal_status},
+            ]
+        }
+    )
+
+    body = _payload(call(client, "get_plugin_execution", task_id=task_id, wait_s=10))
+
+    assert body["status"] == terminal_status
+    assert len(client.calls) == 3
+    assert sleeps == [1.0, 1.0]
+
+
+def test_get_plugin_execution_stops_at_wait_deadline_and_clamps_max(monkeypatch):
+    task_id = "11111111-2222-3333-4444-555555555555"
+    now = [0.0]
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        now[0] += delay
+
+    monkeypatch.setattr(read_only_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(read_only_mod.asyncio, "sleep", fake_sleep)
+
+    client = FakeClient({f"/api/plugin-executions/{task_id}/": {"execution_id": task_id, "status": "running"}})
+
+    body = _payload(call(client, "get_plugin_execution", task_id=task_id, wait_s=999))
+
+    assert body["status"] == "running"
+    assert sum(sleeps) == pytest.approx(60.0)
+    assert len(client.calls) == 61

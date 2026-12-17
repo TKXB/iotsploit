@@ -1,4 +1,6 @@
-from typing import Any, Callable
+import asyncio
+import time
+from typing import Any, Awaitable, Callable
 from urllib.parse import quote
 
 from mcp.server.fastmcp import FastMCP
@@ -8,6 +10,17 @@ from iotsploit_mcp.tools.xlogger_mcp import xlog_mcp
 
 
 logger = xlog_mcp.get_logger("iotsploit_mcp.tools.read_only")
+
+_EXECUTION_STOP_WAIT_STATUSES = frozenset({
+    "completed",
+    "failed",
+    "cancelled",
+    "expired",
+    "waiting_input",
+})
+_DEFAULT_EXECUTION_WAIT_S = 20.0
+_MAX_EXECUTION_WAIT_S = 60.0
+_EXECUTION_POLL_INTERVAL_S = 1.0
 
 
 def _ok(payload: dict[str, Any]) -> dict[str, Any]:
@@ -36,6 +49,18 @@ def _call(name: str, func: Callable[[], dict[str, Any]]) -> dict[str, Any]:
     logger.info("MCP tool call: %s", name)
     try:
         result = _ok(func())
+        logger.info("MCP tool result: %s status=%s", name, result.get("status", "ok"))
+        return result
+    except Exception as exc:
+        logger.error("MCP tool error: %s: %s", name, exc)
+        return _error(exc)
+
+
+async def _acall(name: str, func: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
+    """Async counterpart to ``_call`` for tools that await server-side waits."""
+    logger.info("MCP tool call: %s", name)
+    try:
+        result = _ok(await func())
         logger.info("MCP tool result: %s status=%s", name, result.get("status", "ok"))
         return result
     except Exception as exc:
@@ -106,22 +131,45 @@ def register_read_only_tools(
         return _call("system_status", run)
 
     @mcp.tool()
-    def get_plugin_execution(task_id: str) -> dict[str, Any]:
+    async def get_plugin_execution(
+        task_id: str,
+        wait_s: float = _DEFAULT_EXECUTION_WAIT_S,
+    ) -> dict[str, Any]:
         """Return status, timestamps, result, error and prompt state for one plugin execution.
 
         Pass the `task_id` (or `execution_id`) returned by `execute_plugin` when
         `execution_type` is `"async"` or `"interactive"`.
         Status values: `queued`, `running`, `waiting_input` (non-terminal), or
         `completed`, `failed`, `cancelled`, `expired` (terminal).
+
+        `wait_s` (default 20, clamped to 0..60) waits server-side until the run
+        reaches a terminal state or `waiting_input`, or until `wait_s` seconds
+        elapse. Pass `wait_s=0` for an immediate snapshot. Call this tool at
+        most 3 times for the same `task_id` in one turn; if still running after
+        waiting, report the `task_id` and status to the user and stop polling.
         """
 
-        def run() -> dict[str, Any]:
+        async def run() -> dict[str, Any]:
             clean_id = (task_id or "").strip()
             if not clean_id:
                 return {"status": "error", "message": "task_id is required"}
-            return client().get(f"/api/plugin-executions/{quote(clean_id, safe='')}/")
+            clamped_wait = max(0.0, min(float(wait_s), _MAX_EXECUTION_WAIT_S))
+            path = f"/api/plugin-executions/{quote(clean_id, safe='')}/"
+            http_client = client()
+            payload = http_client.get(path)
+            if clamped_wait <= 0.0 or payload.get("status") in _EXECUTION_STOP_WAIT_STATUSES:
+                return payload
+            deadline = time.monotonic() + clamped_wait
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return payload
+                await asyncio.sleep(min(_EXECUTION_POLL_INTERVAL_S, remaining))
+                payload = http_client.get(path)
+                if payload.get("status") in _EXECUTION_STOP_WAIT_STATUSES:
+                    return payload
 
-        return _call("get_plugin_execution", run)
+        return await _acall("get_plugin_execution", run)
 
     @mcp.tool()
     def system_health() -> dict[str, Any]:
