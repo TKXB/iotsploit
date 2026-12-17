@@ -9,6 +9,13 @@ import re
 import shutil
 import signal
 
+from .errors import (
+    AGENT_PROTOCOL_ERROR,
+    BACKEND_UNREACHABLE,
+    PLUGIN_BLOCKED,
+    PROVIDER_AUTH_ERROR,
+    AssistantError,
+)
 from .mcp_policy import (
     MCP_OFFLINE_ERROR,
     MCP_SERVER_NAME,
@@ -35,6 +42,13 @@ def agent_error(details):
     return "Agent failed. Check its model access, then start a new chat."
 
 
+def classify_agent_error(details):
+    message = agent_error(details)
+    if message.startswith("needs_login:"):
+        return AssistantError(PROVIDER_AUTH_ERROR, message)
+    return AssistantError(AGENT_PROTOCOL_ERROR, message)
+
+
 def qoder_error(details):
     text = str(details).lower()
     if "repeated tool call requires confirmation" in text:
@@ -46,14 +60,38 @@ def qoder_error(details):
     return "Qoder China failed. Check that the CLI can reply on the runtime host."
 
 
+def classify_qoder_error(details):
+    text = str(details).lower()
+    message = qoder_error(details)
+    if "repeated tool call requires confirmation" in text:
+        return AssistantError(PLUGIN_BLOCKED, message)
+    if (
+        any(word in text for word in ("quota", "rate limit", "usage limit", "credits", "429", "额度"))
+        or message.startswith("needs_login:")
+    ):
+        return AssistantError(PROVIDER_AUTH_ERROR, message)
+    return AssistantError(AGENT_PROTOCOL_ERROR, message)
+
+
 def _decode_qoder_event(line):
     message = "Qoder sent an incomplete or invalid response. Check the last result before retrying."
     try:
         event = json.loads(line)
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise ValueError(message) from exc
+        raise AssistantError(AGENT_PROTOCOL_ERROR, message) from exc
     if not isinstance(event, dict) or not event.get("type"):
-        raise ValueError(message)
+        raise AssistantError(AGENT_PROTOCOL_ERROR, message)
+    return event
+
+
+def _decode_cli_event(engine, line):
+    message = f"{engine} sent an incomplete or invalid JSON event."
+    try:
+        event = json.loads(line)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise AssistantError(AGENT_PROTOCOL_ERROR, message) from exc
+    if not isinstance(event, dict):
+        raise AssistantError(AGENT_PROTOCOL_ERROR, message)
     return event
 
 
@@ -221,7 +259,7 @@ def prepare_qoder(folder, native_id):
             shutil.copyfile(source, destination)
             destination.chmod(0o600)
     if not (auth / "user").is_file():
-        raise ValueError(qoder_error("sign in"))
+        raise classify_qoder_error("sign in")
 
     url = mcp_url()
     env = {
@@ -304,13 +342,13 @@ def _validate_init_event(engine, event):
             "%s started with unexpected capabilities enabled: %s", engine, unexpected
         )
         if engine == "qoderclicn":
-            raise ValueError("Qoder China started with unexpected tools or plugins enabled.")
-        raise ValueError("Agent started with unexpected tools or plugins enabled.")
+            raise AssistantError(AGENT_PROTOCOL_ERROR, "Qoder China started with unexpected tools or plugins enabled.")
+        raise AssistantError(AGENT_PROTOCOL_ERROR, "Agent started with unexpected tools or plugins enabled.")
 
     if iotsploit_server is None or (
         isinstance(iotsploit_server, dict) and iotsploit_server.get("status") != "connected"
     ):
-        raise ValueError(MCP_OFFLINE_ERROR)
+        raise AssistantError(BACKEND_UNREACHABLE, MCP_OFFLINE_ERROR)
 
 
 async def cli_turn(session, prompt, emit):
@@ -344,7 +382,7 @@ async def cli_turn(session, prompt, emit):
             await codex_turn(process, session, prompt, emit)
         else:
             qoder = session.engine == "qoderclicn"
-            error_message = qoder_error if qoder else agent_error
+            classify_error = classify_qoder_error if qoder else classify_agent_error
             if session.engine in {"claude", "qoderclicn"}:
                 message = json.dumps({"type": "user", "message": {"role": "user", "content": prompt}})
                 process.stdin.write((message + "\n").encode())
@@ -374,10 +412,13 @@ async def cli_turn(session, prompt, emit):
                 if visible:
                     await emit("text.delta", {"text": visible})
                 if marker:
-                    raise ValueError("Qoder China attempted a tool call. No command was run.")
+                    raise AssistantError(
+                        AGENT_PROTOCOL_ERROR,
+                        "Qoder China attempted a tool call. No command was run.",
+                    )
 
             async for line in process.stdout:
-                event = _decode_qoder_event(line) if qoder else json.loads(line)
+                event = _decode_qoder_event(line) if qoder else _decode_cli_event(session.engine, line)
                 native = event.get("session_id") or event.get("sessionID")
                 if native:
                     session.native_session_id = native
@@ -457,19 +498,19 @@ async def cli_turn(session, prompt, emit):
                 elif kind == "result":
                     if event.get("is_error"):
                         details = event.get("result", event.get("errors", event.get("error", "")))
-                        raise ValueError(error_message(details))
+                        raise classify_error(details)
                     completed = True
                 elif kind == "step_finish":
                     part = event.get("part")
                     completed = isinstance(part, dict) and part.get("reason") == "stop"
                 elif kind == "error":
-                    raise ValueError(error_message(event.get("error", "")))
+                    raise classify_error(event.get("error", ""))
             await process.wait()
             if pending_text:
                 await emit("text.delta", {"text": pending_text})
             if not completed or process.returncode or (qoder and not qoder_ready):
                 error = await stderr
-                raise ValueError(error_message(error))
+                raise classify_error(error)
     finally:
         await terminate(process)
         await stderr
@@ -533,16 +574,16 @@ async def codex_turn(process, session, prompt, emit):
         request_id = sequence
         await send({"id": request_id, "method": method, "params": params})
         while line := await process.stdout.readline():
-            event = json.loads(line)
+            event = _decode_cli_event("codex", line)
             if event.get("id") == request_id and "method" not in event:
                 if "error" in event:
                     message = str(event["error"].get("message", ""))
                     if any(word in message.lower() for word in ("mcp", MCP_SERVER_NAME, "connection refused")):
-                        raise ValueError(MCP_OFFLINE_ERROR)
-                    raise ValueError(agent_error(message))
+                        raise AssistantError(BACKEND_UNREACHABLE, MCP_OFFLINE_ERROR)
+                    raise classify_agent_error(message)
                 return event.get("result", {})
             await notification(event)
-        raise ValueError("Codex disconnected before completing the request.")
+        raise AssistantError(AGENT_PROTOCOL_ERROR, "Codex disconnected before completing the request.")
 
     await rpc("initialize", {"clientInfo": {"name": "iotsploit", "version": "1.0.0"}})
     await send({"method": "initialized"})
@@ -565,7 +606,7 @@ async def codex_turn(process, session, prompt, emit):
     )
     try:
         while completed_status is None and (line := await process.stdout.readline()):
-            event = json.loads(line)
+            event = _decode_cli_event("codex", line)
             await notification(event)
     except asyncio.CancelledError:
         turn_id = started.get("turn", {}).get("id")
@@ -580,5 +621,8 @@ async def codex_turn(process, session, prompt, emit):
     if completed_status == "completed":
         return
     if completed_status:
-        raise ValueError("Codex turn failed or was interrupted. Check sign-in and model access.")
-    raise ValueError("Codex exited without completing the turn.")
+        raise AssistantError(
+            AGENT_PROTOCOL_ERROR,
+            "Codex turn failed or was interrupted. Check sign-in and model access.",
+        )
+    raise AssistantError(AGENT_PROTOCOL_ERROR, "Codex exited without completing the turn.")

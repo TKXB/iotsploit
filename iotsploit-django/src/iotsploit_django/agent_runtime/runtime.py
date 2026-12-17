@@ -9,6 +9,12 @@ import socket
 import uuid
 
 from . import agents, store
+from .errors import (
+    AGENT_PROTOCOL_ERROR,
+    BACKEND_TIMEOUT,
+    PLUGIN_FAILED,
+    AssistantError,
+)
 from .mcp_policy import mcp_url
 from .providers import api_turn, list_mcp_tool_names, run_quick_action
 
@@ -69,7 +75,14 @@ def _format_quick_action_response(action, output):
     if not isinstance(data, dict):
         return f"```json\n{json.dumps(data, indent=2, ensure_ascii=False)}\n```"
     if data.get("status") == "error" or data.get("success") is False:
-        message = data.get("message") or data.get("error") or text
+        err = data.get("error")
+        if isinstance(err, dict):
+            code = err.get("code")
+            message = err.get("message") or data.get("message") or text
+            if code:
+                return f"**{action} failed (`{code}`):** {message}"
+            return f"**{action} failed:** {message}"
+        message = data.get("message") or err or text
         return f"**{action} failed:** {message}"
 
     if action == "system_health" and isinstance(data.get("health_report"), dict):
@@ -278,18 +291,49 @@ class AssistantRuntime:
             await emit("turn.cancelled", {})
         except Exception as exc:
             await store.save_context(session)
-            if isinstance(exc, ValueError):
+            if isinstance(exc, AssistantError):
+                logger.exception(
+                    "Assistant turn failed with %s (session=%s turn=%s)",
+                    exc.code,
+                    session_id,
+                    turn_id,
+                )
+                code, message = exc.code, exc.message
+            elif isinstance(exc, ValueError):
+                logger.exception(
+                    "Assistant turn failed with ValueError (session=%s turn=%s)",
+                    session_id,
+                    turn_id,
+                )
+                code = PLUGIN_FAILED if action else AGENT_PROTOCOL_ERROR
                 message = str(exc)
             elif isinstance(exc, asyncio.TimeoutError):
-                logger.warning("Assistant turn timed out (session=%s turn=%s)", session_id, turn_id)
-                message = "Turn timed out after 5 minutes."
+                logger.exception("Assistant turn timed out (session=%s turn=%s)", session_id, turn_id)
+                code, message = BACKEND_TIMEOUT, "Turn timed out after 5 minutes."
             elif action:
-                logger.exception("Assistant quick action failed (session=%s turn=%s action=%s)", session_id, turn_id, action)
-                message = "Quick action failed. Check the MCP connection."
+                logger.exception(
+                    "Assistant quick action failed (session=%s turn=%s action=%s)",
+                    session_id,
+                    turn_id,
+                    action,
+                )
+                code = PLUGIN_FAILED
+                detail = str(exc).strip()
+                message = (
+                    f"Quick action `{action}` failed ({type(exc).__name__}): {detail}"
+                    if detail
+                    else f"Quick action `{action}` failed ({type(exc).__name__})."
+                )
             else:
                 logger.exception("Assistant turn failed (session=%s turn=%s)", session_id, turn_id)
-                message = "Execution failed. Check provider sign-in and model access."
-            await emit("turn.error", {"message": message})
+                code = AGENT_PROTOCOL_ERROR
+                detail = str(exc).strip()
+                message = (
+                    f"Runtime error ({type(exc).__name__}): {detail}"
+                    if detail
+                    else f"Runtime error ({type(exc).__name__})."
+                )
+            await emit("turn.error", {"code": code, "message": message})
         finally:
             self.release(session_id, asyncio.current_task())
 

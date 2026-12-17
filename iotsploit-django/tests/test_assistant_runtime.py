@@ -105,7 +105,7 @@ def test_discovery_lists_shadowed_binaries_in_version_order(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize(
-    "tools,mcp_servers,plugins,chunks,expected_text,expected_error",
+    "tools,mcp_servers,plugins,chunks,expected_text,expected_error,expected_code",
     [
         pytest.param(
             ["mcp_call", "mcp_get", "mcp_list"],
@@ -113,6 +113,7 @@ def test_discovery_lists_shadowed_binaries_in_version_order(tmp_path, monkeypatc
             [],
             ["Hello"],
             "Hello",
+            None,
             None,
             id="normal-text",
         ),
@@ -123,6 +124,7 @@ def test_discovery_lists_shadowed_binaries_in_version_order(tmp_path, monkeypatc
             ["Hello"],
             "",
             "Qoder China started with unexpected tools or plugins enabled.",
+            "AgentProtocolError",
             id="unexpected-tool-enabled",
         ),
         pytest.param(
@@ -132,6 +134,7 @@ def test_discovery_lists_shadowed_binaries_in_version_order(tmp_path, monkeypatc
             ["Hello"],
             "",
             "Qoder China started with unexpected tools or plugins enabled.",
+            "AgentProtocolError",
             id="unexpected-mcp-server",
         ),
         pytest.param(
@@ -141,6 +144,7 @@ def test_discovery_lists_shadowed_binaries_in_version_order(tmp_path, monkeypatc
             ["Hello"],
             "",
             "Qoder China started with unexpected tools or plugins enabled.",
+            "AgentProtocolError",
             id="unexpected-plugin",
         ),
         pytest.param(
@@ -150,6 +154,7 @@ def test_discovery_lists_shadowed_binaries_in_version_order(tmp_path, monkeypatc
             ["Hello"],
             "",
             "IoTSploit MCP server is unreachable. Start iotsploit-mcp and try again.",
+            "BackendUnreachable",
             id="mcp-offline",
         ),
         pytest.param(
@@ -159,6 +164,7 @@ def test_discovery_lists_shadowed_binaries_in_version_order(tmp_path, monkeypatc
             ["I need more context.\n<｜DSML｜ calls>", "Internal call payload"],
             "I need more context.\n",
             "Qoder China attempted a tool call. No command was run.",
+            "AgentProtocolError",
             id="tool-marker",
         ),
         pytest.param(
@@ -168,6 +174,7 @@ def test_discovery_lists_shadowed_binaries_in_version_order(tmp_path, monkeypatc
             ["I need more context.\n<", "｜DS", "ML｜ call", "s>Internal call payload"],
             "I need more context.\n",
             "Qoder China attempted a tool call. No command was run.",
+            "AgentProtocolError",
             id="split-tool-marker",
         ),
         pytest.param(
@@ -177,11 +184,12 @@ def test_discovery_lists_shadowed_binaries_in_version_order(tmp_path, monkeypatc
             ["Try `ls -la` when x <", " 3. A literal <", "｜DSML"],
             "Try `ls -la` when x < 3. A literal <｜DSML",
             None,
+            None,
             id="command-example-and-incomplete-prefix",
         ),
     ],
 )
-def test_qoder_runtime_transcript(tmp_path, monkeypatch, tools, mcp_servers, plugins, chunks, expected_text, expected_error):
+def test_qoder_runtime_transcript(tmp_path, monkeypatch, tools, mcp_servers, plugins, chunks, expected_text, expected_error, expected_code):
     monkeypatch.setenv("IOTSPLOIT_ASSISTANT_STATE_DIR", str(tmp_path / "sessions"))
     monkeypatch.setenv("QODER_CONFIG_DIR", str(tmp_path / "untrusted"))
     monkeypatch.setenv("IOTSPLOIT_MCP_URL", "http://127.0.0.1:9900/mcp")
@@ -235,7 +243,11 @@ def test_qoder_runtime_transcript(tmp_path, monkeypatch, tools, mcp_servers, plu
     output = [call.args[2:] for call in append.await_args_list]
     assert "".join(payload["text"] for kind, payload in output if kind == "text.delta") == expected_text
     terminal = [(kind, payload) for kind, payload in output if kind.startswith("turn.") and kind != "turn.started"]
-    assert terminal == ([("turn.error", {"message": expected_error})] if expected_error else [("turn.done", {})])
+    assert terminal == (
+        [("turn.error", {"code": expected_code, "message": expected_error})]
+        if expected_error
+        else [("turn.done", {})]
+    )
     args, env = spawn.await_args.args, spawn.await_args.kwargs["env"]
     assert args[args.index("--resume") + 1] == "qoder-1"
     assert args[args.index("--disallowed-tools") + 1] == "ImageUnderstand"
@@ -1031,4 +1043,132 @@ def test_runtime_logs_unhandled_exception_before_emitting_turn_error(monkeypatch
         asyncio.run(runtime._run(session, str(uuid.uuid4()), "scan", None))
 
     assert any("Assistant turn failed" in rec.message and "boom-sqlite-lock" in (rec.exc_text or "") for rec in caplog.records)
+
+
+def test_runtime_emits_typed_error_codes_for_all_paths(monkeypatch, caplog):
+    from iotsploit_django.agent_runtime import errors
+
+    def _run_with_side_effect(*, mode="local", action=None, side_effect=None):
+        runtime = runtime_module.AssistantRuntime()
+        session = SimpleNamespace(
+            id=uuid.uuid4(),
+            mode=mode,
+            engine="qoderclicn",
+            binary_path="qoderclicn",
+            title="t",
+            history=[],
+            native_session_id="",
+            config_id=1 if mode == "api" else None,
+        )
+        emitted = []
+        monkeypatch.setattr(store, "save_context", AsyncMock())
+
+        async def record(sid, tid, kind, payload):
+            emitted.append((kind, payload))
+            return {"type": kind, **payload}
+
+        monkeypatch.setattr(store, "append", AsyncMock(side_effect=record))
+        if action:
+            monkeypatch.setattr(runtime_module, "run_quick_action", AsyncMock(side_effect=side_effect))
+        elif mode == "api":
+            fake_config = SimpleNamespace(id=1, provider="openai", model_name="gpt-4o", api_url="http://x", extra_config={})
+            monkeypatch.setattr(store, "config", AsyncMock(return_value=fake_config))
+            monkeypatch.setattr(runtime_module, "api_turn", AsyncMock(side_effect=side_effect))
+        else:
+            monkeypatch.setattr(agents, "cli_turn", AsyncMock(side_effect=side_effect))
+
+        with caplog.at_level("ERROR", logger=runtime_module.__name__):
+            asyncio.run(runtime._run(session, str(uuid.uuid4()), "scan", action))
+        return [payload for kind, payload in emitted if kind == "turn.error"][-1]
+
+    # BackendUnreachable
+    err = _run_with_side_effect(side_effect=errors.AssistantError(errors.BACKEND_UNREACHABLE, "MCP server offline"))
+    assert err == {"code": "BackendUnreachable", "message": "MCP server offline"}
+
+    # BackendTimeout
+    err = _run_with_side_effect(side_effect=asyncio.TimeoutError())
+    assert err == {"code": "BackendTimeout", "message": "Turn timed out after 5 minutes."}
+
+    # PluginFailed (quick action failure)
+    err = _run_with_side_effect(action="list_plugins", side_effect=RuntimeError("plugin crashed"))
+    assert err["code"] == "PluginFailed"
+    assert "plugin crashed" in err["message"]
+
+    # PluginBlocked
+    err = _run_with_side_effect(side_effect=agents.classify_qoder_error("Repeated tool call requires confirmation"))
+    assert err["code"] == "PluginBlocked"
+    assert "confirmation" in err["message"]
+
+    # AgentProtocolError (unhandled runtime bug no longer shows "Check provider sign-in")
+    err = _run_with_side_effect(side_effect=RuntimeError("unexpected parser crash"))
+    assert err["code"] == "AgentProtocolError"
+    assert "unexpected parser crash" in err["message"]
+    assert "Check provider sign-in" not in err["message"]
+
+    # ProviderAuthError (bad API key)
+    class AuthenticationError(Exception):
+        status_code = 401
+
+    err = _run_with_side_effect(
+        mode="api",
+        side_effect=errors.classify_provider_error(AuthenticationError("Invalid API key provided")),
+    )
+    assert err["code"] == "ProviderAuthError"
+    assert "Invalid API key" in err["message"]
+
+
+def test_malformed_cli_json_is_classified_as_agent_protocol_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("IOTSPLOIT_ASSISTANT_STATE_DIR", str(tmp_path / "sessions"))
+
+    async def broken_stream():
+        yield b"{not-valid-json\n"
+
+    process = SimpleNamespace(
+        stdin=Mock(drain=AsyncMock()),
+        stdout=broken_stream(),
+        stderr=SimpleNamespace(read=AsyncMock(return_value=b"")),
+        wait=AsyncMock(),
+        returncode=0,
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    session = SimpleNamespace(
+        id="chat-bad-json",
+        mode="local",
+        engine="claude",
+        binary_path="/bin/claude",
+        native_session_id="",
+    )
+
+    from iotsploit_django.agent_runtime.errors import AGENT_PROTOCOL_ERROR, AssistantError
+
+    with pytest.raises(AssistantError) as exc_info:
+        asyncio.run(agents.cli_turn(session, "Hi", AsyncMock()))
+
+    assert exc_info.value.code == AGENT_PROTOCOL_ERROR
+
+
+def test_missing_qoder_auth_is_classified_as_provider_auth_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    from iotsploit_django.agent_runtime.errors import PROVIDER_AUTH_ERROR, AssistantError
+
+    with pytest.raises(AssistantError) as exc_info:
+        agents.prepare_qoder(tmp_path / "session", "")
+
+    assert exc_info.value.code == PROVIDER_AUTH_ERROR
+    assert "qoderclicn login" in exc_info.value.message
+
+
+def test_quick_action_response_formats_typed_mcp_error():
+    output = json.dumps({
+        "status": "error",
+        "message": "POST /api/execute_plugin/ timed out after 5.0s",
+        "error": {
+            "code": "BackendTimeout",
+            "message": "POST /api/execute_plugin/ timed out after 5.0s",
+        },
+    })
+    formatted = runtime_module._format_quick_action_response("list_plugins", output)
+    assert "`BackendTimeout`" in formatted
+    assert "timed out after 5.0s" in formatted
+
 

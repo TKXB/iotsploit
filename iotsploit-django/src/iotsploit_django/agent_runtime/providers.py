@@ -3,11 +3,21 @@
 import asyncio
 from contextlib import asynccontextmanager
 import json
+import logging
 
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
+from .errors import (
+    AGENT_PROTOCOL_ERROR,
+    BACKEND_UNREACHABLE,
+    PLUGIN_FAILED,
+    AssistantError,
+    classify_provider_error,
+)
 from .mcp_policy import MCP_OFFLINE_ERROR, format_tool_output, is_tool_error, mcp_url
+
+logger = logging.getLogger(__name__)
 
 
 SYSTEM = (
@@ -29,7 +39,8 @@ async def _open_mcp_session(url):
     except BaseException as exc:
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             raise
-        raise ValueError(MCP_OFFLINE_ERROR) from exc
+        logger.exception("MCP session connection failed for %s", url)
+        raise AssistantError(BACKEND_UNREACHABLE, MCP_OFFLINE_ERROR) from exc
 
 
 async def _call_mcp_tool(mcp_session, name, arguments, call_id, emit):
@@ -55,13 +66,14 @@ async def list_mcp_tool_names(url=None, *, timeout=2.0):
 
         return await asyncio.wait_for(_fetch(), timeout=timeout)
     except Exception:
+        logger.exception("Failed to list MCP tool names from %s", target)
         return None
 
 
 async def run_quick_action(name, url, emit, call_id):
     async with _open_mcp_session(url) as session:
         if not any(tool.name == name for tool in (await session.list_tools()).tools):
-            raise ValueError(f"Unknown or unavailable tool: {name}")
+            raise AssistantError(PLUGIN_FAILED, f"Unknown or unavailable tool: {name}")
         output, _ = await _call_mcp_tool(session, name, {}, call_id, emit)
     return output
 
@@ -102,53 +114,59 @@ async def api_turn(session, config, emit):
                 for tool in mcp_tools
             ]
             messages = list(history)
-            async with AsyncAnthropic(api_key=config.get_api_key(), base_url=config.api_url.rstrip("/")) as client:
-                for _ in range(MAX_TOOL_ROUNDS):
-                    kwargs = {
-                        "model": config.model_name,
-                        "max_tokens": max_tokens,
-                        "system": SYSTEM,
-                        "messages": messages,
-                    }
-                    if anthropic_tools:
-                        kwargs["tools"] = anthropic_tools
-                    async with client.messages.stream(**kwargs) as stream:
-                        async for text in stream.text_stream:
-                            content += text
-                            await emit("text.delta", {"text": text})
-                        response = await stream.get_final_message()
-                    if response.stop_reason == "tool_use":
-                        blocks = list(getattr(response, "content", []) or [])
-                        tool_uses = [b for b in blocks if getattr(b, "type", None) == "tool_use"]
-                        if not tool_uses:
-                            break
-                        assistant_blocks = []
-                        for b in blocks:
-                            btype = getattr(b, "type", None)
-                            if btype == "text":
-                                assistant_blocks.append({"type": "text", "text": getattr(b, "text", "")})
-                            elif btype == "tool_use":
-                                assistant_blocks.append(
-                                    {"type": "tool_use", "id": b.id, "name": b.name, "input": b.input or {}}
+            try:
+                async with AsyncAnthropic(api_key=config.get_api_key(), base_url=config.api_url.rstrip("/")) as client:
+                    for _ in range(MAX_TOOL_ROUNDS):
+                        kwargs = {
+                            "model": config.model_name,
+                            "max_tokens": max_tokens,
+                            "system": SYSTEM,
+                            "messages": messages,
+                        }
+                        if anthropic_tools:
+                            kwargs["tools"] = anthropic_tools
+                        async with client.messages.stream(**kwargs) as stream:
+                            async for text in stream.text_stream:
+                                content += text
+                                await emit("text.delta", {"text": text})
+                            response = await stream.get_final_message()
+                        if response.stop_reason == "tool_use":
+                            blocks = list(getattr(response, "content", []) or [])
+                            tool_uses = [b for b in blocks if getattr(b, "type", None) == "tool_use"]
+                            if not tool_uses:
+                                break
+                            assistant_blocks = []
+                            for b in blocks:
+                                btype = getattr(b, "type", None)
+                                if btype == "text":
+                                    assistant_blocks.append({"type": "text", "text": getattr(b, "text", "")})
+                                elif btype == "tool_use":
+                                    assistant_blocks.append(
+                                        {"type": "tool_use", "id": b.id, "name": b.name, "input": b.input or {}}
+                                    )
+                            messages.append({"role": "assistant", "content": assistant_blocks})
+                            results = []
+                            for tool_use in tool_uses:
+                                output, error = await _call_mcp_tool(
+                                    mcp_session, tool_use.name, tool_use.input or {}, tool_use.id, emit
                                 )
-                        messages.append({"role": "assistant", "content": assistant_blocks})
-                        results = []
-                        for tool_use in tool_uses:
-                            output, error = await _call_mcp_tool(
-                                mcp_session, tool_use.name, tool_use.input or {}, tool_use.id, emit
-                            )
-                            results.append(
-                                {
-                                    "type": "tool_result",
-                                    "tool_use_id": tool_use.id,
-                                    "content": output,
-                                    "is_error": error,
-                                }
-                            )
-                        messages.append({"role": "user", "content": results})
-                        continue
-                    limit_reached = response.stop_reason == "max_tokens"
-                    break
+                                results.append(
+                                    {
+                                        "type": "tool_result",
+                                        "tool_use_id": tool_use.id,
+                                        "content": output,
+                                        "is_error": error,
+                                    }
+                                )
+                            messages.append({"role": "user", "content": results})
+                            continue
+                        limit_reached = response.stop_reason == "max_tokens"
+                        break
+            except AssistantError:
+                raise
+            except Exception as exc:
+                logger.exception("Anthropic provider call failed (model=%s)", config.model_name)
+                raise classify_provider_error(exc) from exc
         else:
             from openai import AsyncAzureOpenAI, AsyncOpenAI
 
@@ -175,65 +193,77 @@ async def api_turn(session, config, emit):
             else:
                 client = AsyncOpenAI(api_key=config.get_api_key() or "ollama", base_url=url)
             messages = [{"role": "system", "content": SYSTEM}, *history]
-            async with client:
-                for _ in range(MAX_TOOL_ROUNDS):
-                    kwargs = {
-                        "model": options.get("deployment_name", config.model_name),
-                        "messages": messages,
-                        "max_tokens": max_tokens,
-                        "stream": True,
-                    }
-                    if openai_tools:
-                        kwargs["tools"] = openai_tools
-                    stream = await client.chat.completions.create(**kwargs)
-                    finish = None
-                    round_text = ""
-                    tool_calls_by_index = {}
-                    async for chunk in stream:
-                        if not chunk.choices:
+            try:
+                async with client:
+                    for _ in range(MAX_TOOL_ROUNDS):
+                        kwargs = {
+                            "model": options.get("deployment_name", config.model_name),
+                            "messages": messages,
+                            "max_tokens": max_tokens,
+                            "stream": True,
+                        }
+                        if openai_tools:
+                            kwargs["tools"] = openai_tools
+                        stream = await client.chat.completions.create(**kwargs)
+                        finish = None
+                        round_text = ""
+                        tool_calls_by_index = {}
+                        async for chunk in stream:
+                            if not chunk.choices:
+                                continue
+                            choice = chunk.choices[0]
+                            finish = choice.finish_reason or finish
+                            delta = choice.delta
+                            if getattr(delta, "content", None):
+                                round_text += delta.content
+                                content += delta.content
+                                await emit("text.delta", {"text": delta.content})
+                            for tc in getattr(delta, "tool_calls", None) or []:
+                                idx = getattr(tc, "index", 0)
+                                entry = tool_calls_by_index.setdefault(
+                                    idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
+                                )
+                                if getattr(tc, "id", None):
+                                    entry["id"] = tc.id
+                                fn = getattr(tc, "function", None)
+                                if fn:
+                                    if getattr(fn, "name", None):
+                                        entry["function"]["name"] += fn.name
+                                    if getattr(fn, "arguments", None):
+                                        entry["function"]["arguments"] += fn.arguments
+                        if finish is None:
+                            raise AssistantError(
+                                AGENT_PROTOCOL_ERROR,
+                                "Provider stream ended before completing the response.",
+                            )
+                        if finish == "tool_calls" and tool_calls_by_index:
+                            ordered_calls = [tool_calls_by_index[i] for i in sorted(tool_calls_by_index)]
+                            messages.append({"role": "assistant", "content": round_text or None, "tool_calls": ordered_calls})
+                            for tc in ordered_calls:
+                                call_id = tc["id"] or f"call_{tc['function']['name']}"
+                                raw_args = tc["function"]["arguments"]
+                                try:
+                                    parsed_args = json.loads(raw_args) if raw_args else {}
+                                except ValueError:
+                                    parsed_args = {}
+                                output, _ = await _call_mcp_tool(
+                                    mcp_session, tc["function"]["name"], parsed_args, call_id, emit
+                                )
+                                messages.append({"role": "tool", "tool_call_id": call_id, "content": output})
                             continue
-                        choice = chunk.choices[0]
-                        finish = choice.finish_reason or finish
-                        delta = choice.delta
-                        if getattr(delta, "content", None):
-                            round_text += delta.content
-                            content += delta.content
-                            await emit("text.delta", {"text": delta.content})
-                        for tc in getattr(delta, "tool_calls", None) or []:
-                            idx = getattr(tc, "index", 0)
-                            entry = tool_calls_by_index.setdefault(
-                                idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
-                            )
-                            if getattr(tc, "id", None):
-                                entry["id"] = tc.id
-                            fn = getattr(tc, "function", None)
-                            if fn:
-                                if getattr(fn, "name", None):
-                                    entry["function"]["name"] += fn.name
-                                if getattr(fn, "arguments", None):
-                                    entry["function"]["arguments"] += fn.arguments
-                    if finish is None:
-                        raise ValueError("Provider stream ended before completing the response.")
-                    if finish == "tool_calls" and tool_calls_by_index:
-                        ordered_calls = [tool_calls_by_index[i] for i in sorted(tool_calls_by_index)]
-                        messages.append({"role": "assistant", "content": round_text or None, "tool_calls": ordered_calls})
-                        for tc in ordered_calls:
-                            call_id = tc["id"] or f"call_{tc['function']['name']}"
-                            raw_args = tc["function"]["arguments"]
-                            try:
-                                parsed_args = json.loads(raw_args) if raw_args else {}
-                            except ValueError:
-                                parsed_args = {}
-                            output, _ = await _call_mcp_tool(
-                                mcp_session, tc["function"]["name"], parsed_args, call_id, emit
-                            )
-                            messages.append({"role": "tool", "tool_call_id": call_id, "content": output})
-                        continue
-                    limit_reached = finish == "length"
-                    break
+                        limit_reached = finish == "length"
+                        break
+            except AssistantError:
+                raise
+            except Exception as exc:
+                logger.exception("OpenAI-compatible provider call failed (provider=%s model=%s)", provider, config.model_name)
+                raise classify_provider_error(exc) from exc
 
     if limit_reached:
-        raise ValueError("Model output limit reached. Start a new chat or increase max_tokens.")
+        raise AssistantError(
+            AGENT_PROTOCOL_ERROR,
+            "Model output limit reached. Start a new chat or increase max_tokens.",
+        )
     if not content:
-        raise ValueError("Model completed the response without text.")
+        raise AssistantError(AGENT_PROTOCOL_ERROR, "Model completed the response without text.")
     session.history = [*history, {"role": "assistant", "content": content}]

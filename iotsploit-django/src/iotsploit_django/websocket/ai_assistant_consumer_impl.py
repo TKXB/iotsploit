@@ -8,6 +8,7 @@ from django.core.exceptions import ObjectDoesNotExist
 
 from iotsploit_django.agent_runtime import store
 from iotsploit_django.agent_runtime.agents import MINIMUM
+from iotsploit_django.agent_runtime.errors import BACKEND_UNREACHABLE, AssistantError
 from iotsploit_django.agent_runtime.runtime import runtime
 
 
@@ -49,7 +50,10 @@ class AIAssistantConsumer(AsyncJsonWebsocketConsumer):
                 session.id,
                 last["turn_id"],
                 "turn.error",
-                {"message": "The server stopped during this turn. It was not rerun. Send a new message to continue."},
+                {
+                    "code": BACKEND_UNREACHABLE,
+                    "message": "The server stopped during this turn. It was not rerun. Send a new message to continue.",
+                },
             )
         events = await store.events(session.id, after)
         await self.send_json(
@@ -109,4 +113,7 @@ class AIAssistantConsumer(AsyncJsonWebsocketConsumer):
                 raise ValueError("Unknown assistant command")
         except (ValueError, TypeError, KeyError, ObjectDoesNotExist) as exc:
             message = "Conversation not found" if isinstance(exc, ObjectDoesNotExist) else str(exc)
-            await self.send_json({"type": "error", "message": message, "running": self.selected in runtime.active})
+            payload = {"type": "error", "message": message, "running": self.selected in runtime.active}
+            if isinstance(exc, AssistantError):
+                payload["code"] = exc.code
+            await self.send_json(payload)
