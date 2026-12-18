@@ -229,7 +229,7 @@ def register_write_tools(
     def answer_plugin_input(
         task_id: str,
         request_id: str,
-        value: Any,
+        value: object,  # `Any` is not a class on Python 3.10 and breaks FastMCP's issubclass check
     ) -> dict[str, Any]:
         """Submit the user's answer to a pending interactive plugin prompt.
 
@@ -274,6 +274,73 @@ def register_write_tools(
         return _call("answer_plugin_input", run)
 
     @mcp.tool()
+    def connect_device(
+        driver_name: str,
+        device_id: str,
+        options: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Initialize (if needed) and connect one scanned device under its driver lease.
+
+        Call after `scan_devices` or `list_devices` for stateful drivers whose
+        commands require an open session (for example `drv_esp32`, `drv_jlink`,
+        `drv_ft2232`, `drv_logic`, or `drv_socketcan` `send`). Pass driver-specific
+        attributes in `options` when required (such as `{"target_device": "...", "interface": "swd"}`
+        for `drv_jlink`, or `{"bitrate": 500000}` for `drv_socketcan`). Call
+        `disconnect_device` when done so other clients and monitors can use the hardware.
+        """
+
+        def run() -> dict[str, Any]:
+            clean_driver = (driver_name or "").strip()
+            clean_device = (device_id or "").strip()
+            if not clean_driver:
+                return {
+                    "status": "error",
+                    "message": "driver_name is required",
+                    "error": {"code": ERROR_PLUGIN_FAILED, "message": "driver_name is required"},
+                }
+            if not clean_device:
+                return {
+                    "status": "error",
+                    "message": "device_id is required",
+                    "error": {"code": ERROR_PLUGIN_FAILED, "message": "device_id is required"},
+                }
+            payload: dict[str, Any] = {"options": options} if options else {}
+            http_client = client()
+            return http_client.post(
+                f"/api/devices/{quote(clean_driver, safe='')}/{quote(clean_device, safe='')}/connect/",
+                json=payload,
+                timeout_s=_exec_timeout_s(http_client),
+            )
+
+        return _call("connect_device", run)
+
+    @mcp.tool()
+    def disconnect_device(driver_name: str, device_id: str) -> dict[str, Any]:
+        """Close one device session and release its hardware lease."""
+
+        def run() -> dict[str, Any]:
+            clean_driver = (driver_name or "").strip()
+            clean_device = (device_id or "").strip()
+            if not clean_driver:
+                return {
+                    "status": "error",
+                    "message": "driver_name is required",
+                    "error": {"code": ERROR_PLUGIN_FAILED, "message": "driver_name is required"},
+                }
+            if not clean_device:
+                return {
+                    "status": "error",
+                    "message": "device_id is required",
+                    "error": {"code": ERROR_PLUGIN_FAILED, "message": "device_id is required"},
+                }
+            return client().post(
+                f"/api/devices/{quote(clean_driver, safe='')}/{quote(clean_device, safe='')}/disconnect/",
+                json={},
+            )
+
+        return _call("disconnect_device", run)
+
+    @mcp.tool()
     def execute_device_command(
         driver_name: str,
         device_id: str,
@@ -284,10 +351,13 @@ def register_write_tools(
 
         Get `command` and its `args` schema from describe_driver, and
         `device_id` from scan_devices or list_devices. The device must have
-        been scanned; it need not be connected, but its driver must be enabled
-        (get_driver_states, set_driver_enabled). Commands act on real hardware
-        and some are irreversible (flash_firmware, erase_flash), so state what
-        a command will do before running it.
+        been scanned and its driver must be enabled (`get_driver_states`,
+        `set_driver_enabled`). Stateless drivers run immediately after scan;
+        stateful drivers (such as `drv_esp32`, `drv_jlink`, `drv_ft2232`,
+        `drv_logic`, and `drv_socketcan` `send`) require `connect_device` first
+        and `disconnect_device` when finished. Commands act on real hardware
+        and some are irreversible (`flash_firmware`, `erase_flash`), so state
+        what a command will do before running it.
         """
 
         def run() -> dict[str, Any]:

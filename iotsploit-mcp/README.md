@@ -64,7 +64,7 @@ This branch exposes an HTTP-backed MCP surface. Read-only tools are:
 - System: `system_status`, `system_health`, `list_urls`
 - Plugins/groups: `list_plugins`, `describe_plugin`, `list_groups`
 - Drivers/devices: `list_device_drivers`, `describe_driver`, `scan_devices`,
-  `list_devices`, `device_info`, `get_driver_states`
+  `list_devices`, `device_info`, `get_driver_states`, `get_device_state`
 - Targets: `list_targets`, `get_target`, `get_current_target`
 - Observations: `get_current_observations`
 - Firmware: `firmware_list`, `firmware_info`
@@ -74,15 +74,19 @@ This branch exposes an HTTP-backed MCP surface. Read-only tools are:
 - Local rig helper: `list_serial_ports`
 
 The mutating tools are `create_target`, `edit_target`, `select_target`,
-`execute_plugin`, `execute_device_command`, `set_driver_enabled` and
-`record_observations`. `execute_plugin` runs an enabled exploit plugin against
-the current target and can interact with attached hardware or the target.
-`execute_device_command` runs one command a driver publishes (see
-`describe_driver`) on one scanned device, such as an ESP32 SCPI command; some
-commands, like `flash_firmware` and `erase_flash`, are irreversible. It needs
-the driver enabled, which `set_driver_enabled` does; that setting persists and
-applies to every client. Django does not yet authenticate these requests (see
-"Mutating `/api/` requests are unauthenticated" in
+`execute_plugin`, `cancel_plugin_execution`, `answer_plugin_input`,
+`connect_device`, `disconnect_device`, `execute_device_command`,
+`set_driver_enabled` and `record_observations`. `execute_plugin` runs an
+enabled exploit plugin against the current target and can interact with
+attached hardware or the target. `connect_device` and `disconnect_device`
+initialize, connect, and close a scanned device under its `DeviceDriverManager`
+lease for stateful drivers (such as ESP32, J-Link, FT2232, logic analyzer, and
+SocketCAN `send`). `execute_device_command` runs one command a driver publishes
+(see `describe_driver`) on one scanned device, such as an ESP32 SCPI command;
+some commands, like `flash_firmware` and `erase_flash`, are irreversible. It
+needs the driver enabled, which `set_driver_enabled` does; that setting
+persists and applies to every client. Django does not yet authenticate these
+requests (see "Mutating `/api/` requests are unauthenticated" in
 `docs/exec-plans/tech-debt-tracker.md`), and the MCP endpoint itself is
 unauthenticated too, so loopback binding is currently the only control: keep
 both bound to loopback or otherwise protected.

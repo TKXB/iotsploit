@@ -1,10 +1,11 @@
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
-from django.views.decorators.http import require_POST
+from django.views.decorators.http import require_GET, require_POST
 from django.http import HttpRequest, HttpResponse
 import json
 import logging
 
+from iotsploit_core.core.device_spec import DeviceState
 from iotsploit_django.tools.monitor_mgr import Pi_Mgr
 from iotsploit_django.composition_root.wiring import get_device_driver_manager
 logger = logging.getLogger(__name__)
@@ -87,34 +88,31 @@ def scan_specific_device(request, driver_name):
                 "message": f"Device '{driver_name}' not found. Available devices: {available_drivers}"
             }, status=404)
         
-        driver = device_manager.get_driver_instance(driver_name)
-        if not driver:
+        scan_result = device_manager.scan_devices(driver_name)
+        if scan_result.get("status") != "success":
             return JsonResponse({
                 "status": "error",
-                "message": f"No driver found for device: {driver_name}"
-            }, status=404)
-            
-        scan_result = driver.scan()
-        
-        if scan_result:
-            if isinstance(scan_result, list):
-                devices = [dev.to_dict(encode_json=True) for dev in scan_result]
-            else:
-                devices = [scan_result.to_dict(encode_json=True)]
-                
+                "driver": driver_name,
+                "devices_found": False,
+                "devices": [],
+                "message": scan_result.get("message", f"Failed to scan with device driver: {driver_name}"),
+            })
+
+        devices = [dev.to_dict(encode_json=True) for dev in scan_result.get("devices", [])]
+        if devices:
             return JsonResponse({
                 "status": "success",
                 "driver": driver_name,
                 "devices_found": True,
-                "devices": devices
+                "devices": devices,
             })
-        else:
-            return JsonResponse({
-                "status": "success",
-                "driver": driver_name,
-                "devices_found": False,
-                "message": "No devices found"
-            })
+        return JsonResponse({
+            "status": "success",
+            "driver": driver_name,
+            "devices_found": False,
+            "devices": [],
+            "message": "No devices found",
+        })
             
     except Exception as e:
         logger.error(f"Error scanning with device driver: {str(e)}")
@@ -222,3 +220,126 @@ def cleanup_devices(request):
             "status": "error",
             "message": str(e)
         }, status=500)
+
+
+@require_GET
+def device_state(request, driver_name, device_id):
+    """Return the lifecycle state for one scanned device."""
+    device_manager = get_device_driver_manager()
+    driver = device_manager.get_driver_instance(driver_name)
+    if not driver:
+        return JsonResponse({
+            "status": "error",
+            "message": f"Driver '{driver_name}' not found",
+        }, status=404)
+
+    state = device_manager.get_device_state(driver_name, device_id)
+    device = driver.get_device(device_id)
+    return JsonResponse({
+        "status": "success",
+        "driver": driver_name,
+        "device_id": device_id,
+        "state": state.value,
+        "driver_enabled": device_manager.is_driver_enabled(driver_name),
+        "known": device is not None,
+    })
+
+
+@csrf_exempt
+@require_POST
+def connect_device(request, driver_name, device_id):
+    """Initialize (if needed) and connect one scanned device under its driver lease."""
+    device_manager = get_device_driver_manager()
+    driver = device_manager.get_driver_instance(driver_name)
+    if not driver:
+        return JsonResponse({
+            "status": "error",
+            "message": f"Driver '{driver_name}' not found",
+        }, status=404)
+
+    if not device_manager.is_driver_enabled(driver_name):
+        return JsonResponse({
+            "status": "error",
+            "driver": driver_name,
+            "device_id": device_id,
+            "state": device_manager.get_device_state(driver_name, device_id).value,
+            "message": f"Driver {driver_name} is disabled",
+        })
+
+    device = driver.get_device(device_id)
+    if not device:
+        return JsonResponse({
+            "status": "error",
+            "driver": driver_name,
+            "device_id": device_id,
+            "state": device_manager.get_device_state(driver_name, device_id).value,
+            "message": f"Device '{device_id}' not found. Scan devices first.",
+        }, status=404)
+
+    options = None
+    if request.body and request.body.strip() and request.content_type != "multipart/form-data":
+        try:
+            data = json.loads(request.body)
+        except ValueError:
+            return JsonResponse({"status": "error", "message": "Invalid JSON body"}, status=400)
+        if not isinstance(data, dict):
+            return JsonResponse({"status": "error", "message": "Request body must be a JSON object"}, status=400)
+        options = data.get("options")
+        if options is not None and not isinstance(options, dict):
+            return JsonResponse({"status": "error", "message": "options must be a JSON object"}, status=400)
+
+    if device_manager.get_device_state(driver_name, device_id) == DeviceState.CONNECTED and not options:
+        return JsonResponse({
+            "status": "success",
+            "driver": driver_name,
+            "device_id": device_id,
+            "state": DeviceState.CONNECTED.value,
+            "message": "Device already connected",
+        })
+
+    prev_attributes = dict(device.attributes or {}) if options else None
+    if options:
+        device.attributes.update(options)
+
+    result = device_manager.connect_device(driver_name, device)
+    if options and result.get("status") != "success" and prev_attributes is not None:
+        device.attributes.clear()
+        device.attributes.update(prev_attributes)
+
+    return JsonResponse({
+        **result,
+        "driver": driver_name,
+        "device_id": device_id,
+        "state": device_manager.get_device_state(driver_name, device_id).value,
+    })
+
+
+@csrf_exempt
+@require_POST
+def disconnect_device(request, driver_name, device_id):
+    """Close one scanned device and release its driver lease."""
+    device_manager = get_device_driver_manager()
+    driver = device_manager.get_driver_instance(driver_name)
+    if not driver:
+        return JsonResponse({
+            "status": "error",
+            "message": f"Driver '{driver_name}' not found",
+        }, status=404)
+
+    device = driver.get_device(device_id)
+    if not device:
+        return JsonResponse({
+            "status": "error",
+            "driver": driver_name,
+            "device_id": device_id,
+            "state": device_manager.get_device_state(driver_name, device_id).value,
+            "message": f"Device '{device_id}' not found",
+        }, status=404)
+
+    result = device_manager.close_device(driver_name, device)
+    return JsonResponse({
+        **result,
+        "driver": driver_name,
+        "device_id": device_id,
+        "state": device_manager.get_device_state(driver_name, device_id).value,
+    })

@@ -32,10 +32,16 @@ PRODUCTION_ENVIRONMENT = {
         "/api/list_devices/",
         "/api/initialize_devices/",
         "/api/cleanup_devices/",
+        "/api/devices/driver/dev1/connect/",
+        "/api/devices/driver/dev1/disconnect/",
     ],
 )
 def test_device_actions_reject_get(path: str):
     assert Client().get(path).status_code == 405
+
+
+def test_device_state_rejects_post():
+    assert Client().post("/api/devices/driver/dev1/state/").status_code == 405
 
 
 def test_device_scan_reaches_the_view(monkeypatch):

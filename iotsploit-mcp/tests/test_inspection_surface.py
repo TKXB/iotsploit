@@ -19,12 +19,15 @@ def test_inspection_tools_do_not_register_scan():
 
         assert {
             "list_devices",
+            "get_device_state",
             "get_current_target",
             "list_plugins",
             "system_health",
             "get_plugin_execution",
         } <= tools
         assert "scan_devices" not in tools
+        assert "connect_device" not in tools
+        assert "disconnect_device" not in tools
         assert "cancel_plugin_execution" not in tools
         assert "answer_plugin_input" not in tools
         with pytest.raises(Exception, match="Unknown tool"):

@@ -69,7 +69,7 @@ def call(client: FakeClient, tool: str, **kwargs) -> Any:
     return asyncio.run(mcp.call_tool(tool, kwargs))
 
 
-def test_the_write_surface_is_exactly_these_nine(monkeypatch):
+def test_the_write_surface_is_exactly_these_eleven(monkeypatch):
     """Deletion is absent on purpose. It is the one that is not recoverable."""
     assert set(tools(FakeClient())) == {
         "create_target",
@@ -78,6 +78,8 @@ def test_the_write_surface_is_exactly_these_nine(monkeypatch):
         "execute_plugin",
         "cancel_plugin_execution",
         "answer_plugin_input",
+        "connect_device",
+        "disconnect_device",
         "execute_device_command",
         "set_driver_enabled",
         "record_observations",
@@ -272,6 +274,51 @@ def test_execute_device_command_defaults_args_to_empty(monkeypatch):
          device_id="esp32_0", command="reset")
 
     assert client.calls[0][1]["args"] == {}
+
+
+def test_connect_device_posts_options_with_exec_timeout(monkeypatch):
+    monkeypatch.setenv("IOTSPLOIT_DJANGO_API_EXEC_TIMEOUT_S", "80.0")
+    client = FakeClient()
+
+    call(
+        client,
+        "connect_device",
+        driver_name="drv_jlink",
+        device_id="jlink_123",
+        options={"target_device": "STM32F407VG", "interface": "swd"},
+    )
+
+    assert client.calls == [
+        (
+            "/api/devices/drv_jlink/jlink_123/connect/",
+            {"options": {"target_device": "STM32F407VG", "interface": "swd"}},
+        )
+    ]
+    assert client.timeouts == [80.0]
+
+
+def test_connect_device_omits_unset_options_and_disconnect_posts_empty_body():
+    client = FakeClient()
+
+    call(client, "connect_device", driver_name="drv_esp32", device_id="esp32s3_001")
+    call(client, "disconnect_device", driver_name="drv_esp32", device_id="esp32s3_001")
+
+    assert client.calls == [
+        ("/api/devices/drv_esp32/esp32s3_001/connect/", {}),
+        ("/api/devices/drv_esp32/esp32s3_001/disconnect/", {}),
+    ]
+
+
+@pytest.mark.parametrize("tool_name", ["connect_device", "disconnect_device"])
+def test_device_lifecycle_tools_reject_blank_identifiers(tool_name: str):
+    client = FakeClient()
+
+    res_driver = call(client, tool_name, driver_name=" ", device_id="esp32s3_001")
+    res_device = call(client, tool_name, driver_name="drv_esp32", device_id=" ")
+
+    assert client.calls == []
+    assert "driver_name is required" in str(res_driver)
+    assert "device_id is required" in str(res_device)
 
 
 @pytest.mark.parametrize(("enabled", "path"), [

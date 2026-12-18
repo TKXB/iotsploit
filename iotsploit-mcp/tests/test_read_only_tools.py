@@ -369,3 +369,37 @@ def test_get_plugin_execution_docstring_guides_waiting_input_answer():
     assert "waiting_input" in doc
     assert "answer_plugin_input" in doc
     assert "never pick" in doc.lower()
+
+
+def test_get_device_state_queries_encoded_route():
+    expected = {
+        "status": "success",
+        "driver": "drv_esp32",
+        "device_id": "esp32s3_001",
+        "state": "connected",
+        "driver_enabled": True,
+        "known": True,
+    }
+    client = FakeClient({"/api/devices/drv_esp32/esp32s3_001/state/": expected})
+
+    body = _payload(call(client, "get_device_state", driver_name="drv_esp32", device_id="esp32s3_001"))
+
+    assert client.calls == [("/api/devices/drv_esp32/esp32s3_001/state/", {})]
+    assert body == expected
+
+
+@pytest.mark.parametrize(
+    ("driver_name", "device_id", "expected_msg"),
+    [
+        ("  ", "esp32s3_001", "driver_name is required"),
+        ("drv_esp32", "  ", "device_id is required"),
+    ],
+)
+def test_get_device_state_rejects_blank_identifiers(driver_name: str, device_id: str, expected_msg: str):
+    client = FakeClient()
+
+    body = _payload(call(client, "get_device_state", driver_name=driver_name, device_id=device_id))
+
+    assert client.calls == []
+    assert body["status"] == "error"
+    assert body["message"] == expected_msg

@@ -287,6 +287,22 @@ def register_read_only_tools(
         return _call("get_driver_states", lambda: client().get("/api/get_driver_states/"))
 
     @mcp.tool()
+    def get_device_state(driver_name: str, device_id: str) -> dict[str, Any]:
+        """Return the lifecycle state for one scanned device (`unknown`, `discovered`, `initialized`, `connected`, `active`, `disconnected`, `error`)."""
+
+        def run() -> dict[str, Any]:
+            clean_driver = (driver_name or "").strip()
+            clean_device = (device_id or "").strip()
+            if not clean_driver:
+                return _error_payload(ERROR_PLUGIN_FAILED, "driver_name is required")
+            if not clean_device:
+                return _error_payload(ERROR_PLUGIN_FAILED, "device_id is required")
+            path = f"/api/devices/{quote(clean_driver, safe='')}/{quote(clean_device, safe='')}/state/"
+            return client().get(path)
+
+        return _call("get_device_state", run)
+
+    @mcp.tool()
     def list_targets() -> dict[str, Any]:
         """List configured IoTSploit targets, one summary row each.
 

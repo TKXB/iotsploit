@@ -92,6 +92,10 @@ class RecordingDriver(BaseDeviceDriver):
         self.last_args = args
         return f"{command} on {device.device_id}"
 
+    def _close_impl(self, device: Device) -> bool:
+        self.calls.append(("close", device.device_id))
+        return True
+
 
 class ForgetfulRepo:
     """The driver-state port, backed by nothing: this test persists no state."""
@@ -327,3 +331,77 @@ def test_a_disabled_driver_lists_no_devices(driver, manager):
 
     assert body == {"status": "success", "devices": [], "message": "No devices found"}
     assert driver.calls == []
+
+
+def test_single_driver_scan_refuses_a_disabled_driver(driver, manager):
+    manager.disable_driver(DRIVER)
+
+    response = Client().post(SCAN_PATH)
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "error"
+    assert response.json()["devices"] == []
+    assert driver.calls == []
+
+
+def test_device_connect_state_and_disconnect_follow_lifecycle(driver):
+    client = Client()
+    assert client.get(f"/api/devices/{DRIVER}/stub_001/state/").json()["state"] == "unknown"
+
+    client.post(SCAN_PATH)
+    assert client.get(f"/api/devices/{DRIVER}/stub_001/state/").json() == {
+        "status": "success",
+        "driver": DRIVER,
+        "device_id": "stub_001",
+        "state": "discovered",
+        "driver_enabled": True,
+        "known": True,
+    }
+
+    connect_resp = client.post(
+        f"/api/devices/{DRIVER}/stub_001/connect/",
+        data=json.dumps({"options": {"target_device": "STM32F407VG", "interface": "swd"}}),
+        content_type="application/json",
+    )
+    assert connect_resp.status_code == 200
+    assert connect_resp.json()["status"] == "success"
+    assert connect_resp.json()["state"] == "connected"
+    assert driver.get_device("stub_001").attributes["target_device"] == "STM32F407VG"
+
+    # Second connect without new options is idempotent.
+    second_resp = client.post(f"/api/devices/{DRIVER}/stub_001/connect/")
+    assert second_resp.status_code == 200
+    assert second_resp.json()["status"] == "success"
+    assert second_resp.json()["state"] == "connected"
+
+    disconnect_resp = client.post(f"/api/devices/{DRIVER}/stub_001/disconnect/")
+    assert disconnect_resp.status_code == 200
+    assert disconnect_resp.json()["status"] == "success"
+    assert disconnect_resp.json()["state"] == "disconnected"
+    assert driver.calls == [
+        ("scan",),
+        ("initialize", "stub_001"),
+        ("connect", "stub_001"),
+        ("close", "stub_001"),
+    ]
+
+
+def test_device_connect_validates_missing_device_disabled_driver_and_bad_options(driver, manager):
+    client = Client()
+
+    assert client.post(f"/api/devices/{DRIVER}/stub_001/connect/").status_code == 404
+    assert client.post("/api/devices/drv_absent/stub_001/connect/").status_code == 404
+
+    client.post(SCAN_PATH)
+    bad_opts = client.post(
+        f"/api/devices/{DRIVER}/stub_001/connect/",
+        data=json.dumps({"options": "not-an-object"}),
+        content_type="application/json",
+    )
+    assert bad_opts.status_code == 400
+
+    manager.disable_driver(DRIVER)
+    disabled = client.post(f"/api/devices/{DRIVER}/stub_001/connect/")
+    assert disabled.status_code == 200
+    assert disabled.json()["status"] == "error"
+    assert "disabled" in disabled.json()["message"]
