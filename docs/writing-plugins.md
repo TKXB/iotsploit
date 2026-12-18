@@ -234,6 +234,17 @@ into it.
 For continuous data add `_setup_acquisition` / `_acquisition_loop` /
 `_cleanup_acquisition` and broadcast `StreamData`; streaming is already wired.
 
+### Packaging a device driver as a wheel
+
+Device drivers can be built and installed from `.whl` archives the same way as
+exploit plugins: declare supported Python and `iotsploit-core` versions in
+`pyproject.toml`, register one or more `BaseDeviceDriver` subclasses under
+`[tool.poetry.plugins."iotsploit.device_drivers"]`, build with
+`poetry build --format wheel`, and install via the Flutter **Drivers → Manage
+packages** dialog (or `install_plugin_pkg` in the shell). Uninstalling a driver
+wheel closes its open devices and releases hardware leases before removing the
+package.
+
 ## Test
 
 Take the highest rung and say which: real hardware on the rig (`hardware`), a

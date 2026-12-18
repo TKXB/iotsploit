@@ -174,9 +174,96 @@ def test_uninstall_refuses_builtin_distribution(client, monkeypatch):
         pytest.fail("reload should not run when uninstall is refused")
 
     monkeypatch.setattr(packages, "_reload_plugins", never_reload)
-    response = client.post(_ROOT + "iotsploit-exploits/uninstall/")
-    assert response.status_code == 409
-    assert "built-in" in response.json()["message"]
+    for dist in ("iotsploit-exploits", "iotsploit-drivers"):
+        response = client.post(_ROOT + f"{dist}/uninstall/")
+        assert response.status_code == 409
+        assert "built-in" in response.json()["message"]
+
+
+def test_driver_wheel_review_install_filter_and_uninstall_reload_device_manager(client, monkeypatch):
+    reloaded_plugins = []
+    reloaded_drivers = []
+    unloaded_drivers = []
+    installed_state = []
+
+    def fake_install(path, existing_plugins=(), existing_drivers=()):
+        wheel = packages.plugin_wheel.inspect_wheel(path)
+        packages.plugin_wheel.validate_local_wheel(wheel, existing_plugins, existing_drivers)
+        installed_state.append(
+            packages.plugin_wheel.describe_wheel_metadata(wheel) | {"state": "installed"}
+        )
+        return wheel
+
+    def fake_uninstall(dist):
+        installed_state.clear()
+        return dist
+
+    monkeypatch.setattr(packages, "_existing_plugin_names", lambda: set())
+    monkeypatch.setattr(packages, "_existing_driver_names", lambda: {"drv_socketcan"})
+    monkeypatch.setattr(packages, "_reload_plugins", lambda: reloaded_plugins.append(True))
+    monkeypatch.setattr(packages, "_reload_drivers", lambda: reloaded_drivers.append(True))
+    monkeypatch.setattr(packages, "_unload_drivers", lambda names: unloaded_drivers.extend(names))
+    monkeypatch.setattr(packages.plugin_wheel, "install_local_wheel", fake_install)
+    monkeypatch.setattr(packages.plugin_wheel, "uninstall_local_wheel", fake_uninstall)
+    monkeypatch.setattr(
+        packages.plugin_wheel,
+        "distribution_driver_entry_points",
+        lambda dist: ["drv_buspirate"] if dist == "acme-buspirate-driver" else [],
+    )
+    monkeypatch.setattr(
+        packages.plugin_wheel,
+        "installed_plugin_packages",
+        lambda *, plugin_name_map=None, kind=None: [
+            pkg for pkg in installed_state if not kind or kind in pkg.get("kinds", [])
+        ],
+    )
+
+    # Collision with an existing driver is caught at review time.
+    colliding_name, colliding_raw = _build_wheel_bytes(
+        name="acme-socketcan-dup",
+        entry_points="[iotsploit.device_drivers]\ndrv_socketcan = acme_dup:DupDriver\n",
+    )
+    review_dup = client.post(
+        _ROOT + "review/",
+        {"wheel": SimpleUploadedFile(colliding_name, colliding_raw, content_type="application/octet-stream")},
+    )
+    assert review_dup.status_code == 200
+    assert review_dup.json()["compatible"] is False
+    assert "drv_socketcan" in review_dup.json()["reason"]
+
+    # Valid driver wheel reviews, installs, lists under ?kind=driver, and unloads before uninstall.
+    filename, raw = _build_wheel_bytes(
+        name="acme-buspirate-driver",
+        summary="Bus Pirate SPI/I2C driver",
+        entry_points="[iotsploit.device_drivers]\ndrv_buspirate = acme_buspirate:BusPirateDriver\n",
+    )
+    review = client.post(
+        _ROOT + "review/",
+        {"wheel": SimpleUploadedFile(filename, raw, content_type="application/octet-stream")},
+    )
+    assert review.status_code == 200
+    assert review.json()["compatible"] is True
+    assert review.json()["drivers"] == ["drv_buspirate"]
+    assert review.json()["kinds"] == ["driver"]
+
+    install_resp = client.post(
+        _ROOT + "install/",
+        {"wheel": SimpleUploadedFile(filename, raw, content_type="application/octet-stream")},
+    )
+    assert install_resp.status_code == 200
+    assert install_resp.json()["distribution"] == "acme-buspirate-driver"
+    assert install_resp.json()["drivers"] == ["drv_buspirate"]
+    assert reloaded_drivers == [True]
+    assert reloaded_plugins == []
+
+    assert len(client.get(_ROOT + "?kind=driver").json()["packages"]) == 1
+    assert len(client.get(_ROOT + "?kind=plugin").json()["packages"]) == 0
+    assert client.get(_ROOT + "?kind=bogus").status_code == 400
+
+    uninstall_resp = client.post(_ROOT + "acme-buspirate-driver/uninstall/")
+    assert uninstall_resp.status_code == 200
+    assert unloaded_drivers == ["drv_buspirate"]
+    assert len(reloaded_drivers) == 2
 
 
 @pytest.mark.django

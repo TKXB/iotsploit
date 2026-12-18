@@ -179,3 +179,77 @@ def test_a_refused_transition_leaves_the_state_unchanged(manager):
     manager._update_device_state(f"{DRIVER}::{DEVICE.device_id}", DeviceState.CONNECTED)
 
     assert state(manager) is DeviceState.DISCOVERED
+
+
+def test_reload_entry_point_drivers_diffs_without_disrupting_active_driver(
+    monkeypatch, tmp_path, lease
+):
+    closed = []
+
+    class ExtraDriver(BaseDeviceDriver):
+        def resource_key(self, device):
+            return "usb:extra/1"
+
+        def _scan_impl(self):
+            return [Device(device_id="extra_1", name="Extra 1", device_type=DeviceType.USB)]
+
+        def _initialize_impl(self, device):
+            return True
+
+        def _connect_impl(self, device):
+            return True
+
+        def _command_impl(self, device, command, args=None):
+            return "extra"
+
+        def _close_impl(self, device):
+            closed.append(device.device_id)
+            return True
+
+    class FakeEntryPoint:
+        def __init__(self, name, cls):
+            self.name = name
+            self.value = f"pkg:{cls.__name__}"
+            self._cls = cls
+
+        def load(self):
+            return self._cls
+
+    active_eps = [FakeEntryPoint(DRIVER, AdapterDriver)]
+    monkeypatch.setattr(DeviceDriverManager, "_instance", None)
+    monkeypatch.setattr(
+        DeviceDriverManager,
+        "_iter_entry_points",
+        staticmethod(lambda group: list(active_eps) if group == "iotsploit.device_drivers" else []),
+    )
+    mgr = DeviceDriverManager(
+        driver_state_repo=Repo(),
+        plugins_dir=None,
+        usb_config_file=tmp_path / "none.json",
+        resource_lease=lease,
+    )
+    original_adapter = mgr.drivers[DRIVER]
+    open_device(mgr)
+
+    # Install a second driver wheel: original active driver instance and lease stay untouched.
+    active_eps.append(FakeEntryPoint("drv_extra", ExtraDriver))
+    mgr.reload_entry_point_drivers()
+    assert mgr.drivers[DRIVER] is original_adapter
+    assert state(mgr) is DeviceState.CONNECTED
+    assert "drv_extra" in mgr.drivers
+    assert mgr.is_driver_enabled("drv_extra") is True
+
+    # Open the extra driver's device, then uninstall its wheel: device closes and lease releases.
+    extra_dev = mgr.scan_devices("drv_extra")["devices"][0]
+    mgr.initialize_device("drv_extra", extra_dev)
+    mgr.connect_device("drv_extra", extra_dev)
+    assert "usb:extra/1" in lease.held
+
+    active_eps.pop()
+    mgr.reload_entry_point_drivers()
+    assert "drv_extra" not in mgr.drivers
+    assert "drv_extra" not in mgr.driver_requirements
+    assert closed == ["extra_1"]
+    assert "usb:extra/1" not in lease.held
+    assert mgr.drivers[DRIVER] is original_adapter
+    assert state(mgr) is DeviceState.CONNECTED

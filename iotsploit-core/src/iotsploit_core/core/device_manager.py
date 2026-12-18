@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from importlib import metadata as importlib_metadata
+import importlib
 import importlib.util
 import json
 import logging
 import os
 import threading
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -58,6 +60,7 @@ class DeviceDriverManager:
             # Drivers loaded from `plugins_dir`. Entry-point drivers are owned by
             # the installed packages and survive a root change; these do not.
             self.filesystem_drivers: set[str] = set()
+            self.entry_point_drivers: set[str] = set()
             self.driver_requirements: dict[str, tuple[str, ...]] = {}
             self.driver_load_failures: dict[str, Availability] = {}
             self.device_states = {}  # Store device states, format: 'driver_name::device_id': DeviceState
@@ -213,14 +216,66 @@ class DeviceDriverManager:
             return list(entry_points.select(group=group))
         return list(entry_points.get(group, []))
 
+    def unload_drivers(self, driver_names: Iterable[str]) -> List[str]:
+        """Close open devices and drop the named drivers from the registry."""
+        unloaded: List[str] = []
+        for driver_name in list(driver_names):
+            if (
+                driver_name not in self.entry_point_drivers
+                and driver_name not in self.drivers
+                and driver_name not in self.driver_requirements
+                and driver_name not in self.driver_load_failures
+            ):
+                continue
+            self._close_all_driver_devices(driver_name)
+            prefix = f"{driver_name}::"
+            for device_key in [k for k in self.device_states if k.startswith(prefix)]:
+                self.device_states.pop(device_key, None)
+            self.plugins.pop(driver_name, None)
+            self.drivers.pop(driver_name, None)
+            self.driver_requirements.pop(driver_name, None)
+            self.driver_load_failures.pop(driver_name, None)
+            self.driver_states.pop(driver_name, None)
+            self.entry_point_drivers.discard(driver_name)
+            unloaded.append(driver_name)
+            logger.info("Unloaded device driver: %s", driver_name)
+        return unloaded
+
+    def reload_entry_point_drivers(self) -> None:
+        """Diff-reload packaged drivers without disrupting untouched active drivers."""
+        self._load_entry_point_drivers()
+
+    def _ensure_driver_state(self, driver_name: str) -> None:
+        if driver_name in self.driver_states:
+            return
+        try:
+            persisted = self._driver_state_repo.get_enabled(driver_name)
+        except Exception as e:
+            logger.error(f"Error reading driver state for {driver_name}: {e}")
+            persisted = None
+        if persisted is None:
+            self.driver_states[driver_name] = True
+            self._save_driver_state(driver_name, True)
+        else:
+            self.driver_states[driver_name] = bool(persisted)
+
     def _load_entry_point_drivers(self) -> None:
         """Load packaged drivers declared via Python entry points."""
+        importlib.invalidate_caches()
         group = "iotsploit.device_drivers"
-        for entry_point in self._iter_entry_points(group):
+        entry_points = self._iter_entry_points(group)
+        current_names = {entry_point.name for entry_point in entry_points}
+
+        removed = self.entry_point_drivers - current_names
+        if removed:
+            self.unload_drivers(sorted(removed))
+
+        for entry_point in entry_points:
             driver_name = entry_point.name
-            if driver_name in self.driver_requirements:
-                logger.debug("Skipping duplicate device driver entry point: %s", driver_name)
+            if driver_name in self.drivers:
+                logger.debug("Skipping already-loaded device driver entry point: %s", driver_name)
                 continue
+            self.driver_load_failures.pop(driver_name, None)
 
             try:
                 driver_class = entry_point.load()
@@ -239,6 +294,9 @@ class DeviceDriverManager:
                 self.plugins[driver_name] = driver_class
                 self.driver_requirements[driver_name] = tuple(getattr(driver_class, "REQUIRES", ()))
                 self.drivers[driver_name] = driver_class()
+                self.entry_point_drivers.add(driver_name)
+                if getattr(self, "_initialized", False):
+                    self._ensure_driver_state(driver_name)
                 logger.info("Loaded device driver entry point: %s (%s)", driver_name, driver_class.__name__)
             except Exception as e:
                 logger.error("Failed to load device driver entry point %s: %s", driver_name, str(e))
@@ -248,6 +306,7 @@ class DeviceDriverManager:
                     f"{type(e).__name__}: {e}",
                     "Install the driver's missing dependency for this platform.",
                 )
+                self.entry_point_drivers.add(driver_name)
 
     def load_plugins(self):
         """Load device drivers from entry points first, then legacy filesystem fallbacks."""
