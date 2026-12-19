@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
-"""Tool management: discovery, validation, and cross-platform execution."""
+"""Tool management: code-derived discovery, validation, and cross-platform execution."""
 
-import os
-import shutil
-import subprocess
-import platform
+from __future__ import annotations
+
 import json
 import logging
-from pathlib import Path
-from typing import Dict, List, Optional, Any
-from dataclasses import dataclass, field, asdict
-from enum import Enum
+import os
+import platform
+import re
+import shutil
+import subprocess
 import threading
 import time
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from enum import Enum
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
-# Import ExecutionResult from execution_backend to avoid duplication
 from .execution_backend import ExecutionResult, get_execution_backend_manager
-from .tool_config import get_tool_config_manager, ToolConfig
 from .execution_queue import get_execution_queue
 
 logger = logging.getLogger(__name__)
@@ -25,55 +27,145 @@ logger = logging.getLogger(__name__)
 # from the runtime cache instead of re-running every tool's `--version`.
 TOOL_CACHE_TTL_SECONDS = 3600
 
-# Curated, version-controlled fields. These live in conf/tools.json and are never
-# rewritten by runtime detection.
-STATIC_TOOL_FIELDS = (
-    "name", "aliases", "dependencies", "platforms",
-    "min_version", "max_version", "metadata",
-)
-# Machine-specific detection results. These live in the gitignored runtime cache
-# (.tools_cache.json) because they differ per host and change on every probe.
-RUNTIME_TOOL_FIELDS = ("path", "version", "status", "last_checked")
+ALL_PLATFORMS: tuple[str, ...] = ("linux", "darwin", "windows")
+_VALID_PLATFORMS = frozenset(ALL_PLATFORMS)
+
+# Curated metadata defaults for known external binaries.
+# Tool membership itself is derived from loaded plugin/driver REQUIRES and
+# firmware programmer declarations; this catalog supplies human-readable
+# descriptions, install hints, and minimum versions without a separate config dir.
+TOOL_METADATA: Dict[str, Dict[str, Any]] = {
+    "nmap": {
+        "description": "Network host discovery and port scanner",
+        "install_hint": "sudo apt install nmap",
+        "min_version": "7.0",
+    },
+    "hydra": {
+        "description": "Parallelized network login brute-forcer",
+        "install_hint": "sudo apt install hydra",
+    },
+    "adb": {
+        "description": "Android Debug Bridge for device inspection and shell access",
+        "install_hint": "sudo apt install android-tools-adb",
+    },
+    "nmcli": {
+        "description": "NetworkManager CLI for Ethernet VLAN and interface control",
+        "install_hint": "sudo apt install network-manager",
+        "platforms": ["linux"],
+    },
+    "ubertooth-util": {
+        "description": "Ubertooth One device control and firmware utility",
+        "install_hint": "sudo apt install ubertooth",
+        "platforms": ["linux", "darwin"],
+        "min_version": "2018-12-R1",
+    },
+    "ubertooth-btle": {
+        "description": "Ubertooth Bluetooth Low Energy packet sniffer",
+        "install_hint": "sudo apt install ubertooth",
+        "platforms": ["linux", "darwin"],
+        "min_version": "2018-12-R1",
+    },
+    "esptool": {
+        "description": "ESP32/ESP8266 serial bootloader firmware flasher",
+        "install_hint": "pip install esptool",
+    },
+    "openocd": {
+        "description": "On-Chip Debugger for JTAG/SWD flashing and debugging",
+        "install_hint": "sudo apt install openocd",
+    },
+    "dfu-util": {
+        "description": "USB Device Firmware Upgrade (DFU) programmer",
+        "install_hint": "sudo apt install dfu-util",
+    },
+    "openFPGALoader": {
+        "description": "Universal FPGA bitstream programmer",
+        "install_hint": "sudo apt install openfpgaloader",
+    },
+    "greatfet_firmware": {
+        "description": "GreatFET One SPI/SRAM firmware updater",
+        "install_hint": "pip install greatfet",
+    },
+}
+
+
+def default_tool_metadata(name: str, used_by: Sequence[str] = ()) -> Dict[str, Any]:
+    """Return default metadata for ``name`` with sensible fallbacks."""
+    meta = TOOL_METADATA.get(name, {})
+    description = meta.get("description")
+    if not description:
+        if used_by:
+            description = f"External binary '{name}' used by {', '.join(used_by)}"
+        else:
+            description = f"External binary '{name}'"
+    install_hint = meta.get("install_hint") or f"Install '{name}' and ensure it is on PATH."
+    return {
+        "description": description,
+        "install_hint": install_hint,
+        "min_version": meta.get("min_version"),
+        "max_version": meta.get("max_version"),
+        "aliases": list(meta.get("aliases", [])),
+        "platforms": list(meta.get("platforms", ALL_PLATFORMS)),
+    }
+
+
+def _order_platforms(platforms: Sequence[str]) -> List[str]:
+    ordered = [p for p in ALL_PLATFORMS if p in platforms]
+    return ordered or list(ALL_PLATFORMS)
+
 
 class ToolStatus(Enum):
     """Tool availability status"""
+
     AVAILABLE = "available"
     MISSING = "missing"
     INVALID = "invalid"
     PERMISSION_DENIED = "permission_denied"
     VERSION_MISMATCH = "version_mismatch"
 
+
 @dataclass
 class ToolInfo:
-    """Information about a tool"""
+    """Information about a registered external binary."""
+
     name: str
     path: Optional[str] = None
     version: Optional[str] = None
     status: ToolStatus = ToolStatus.MISSING
     aliases: List[str] = field(default_factory=list)
     dependencies: List[str] = field(default_factory=list)
-    platforms: List[str] = field(default_factory=lambda: ["linux", "darwin", "windows"])
+    platforms: List[str] = field(default_factory=lambda: list(ALL_PLATFORMS))
     min_version: Optional[str] = None
     max_version: Optional[str] = None
     last_checked: Optional[float] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+    description: Optional[str] = None
+    required: bool = False
+    install_hint: Optional[str] = None
+    source: str = "manual"
+    used_by: List[str] = field(default_factory=list)
+
 
 @dataclass
 class CategoryInfo:
     """Information about the tool category"""
+
     name: str
     description: str
     tools: List[str] = field(default_factory=list)
 
+
 class SystemHealth(Enum):
     """System health status"""
+
     HEALTHY = "healthy"
     DEGRADED = "degraded"
     CRITICAL = "critical"
 
+
 @dataclass
 class SystemStatus:
     """Overall system status"""
+
     health: SystemHealth
     total_tools: int
     available_tools: int
@@ -82,314 +174,240 @@ class SystemStatus:
     can_operate: bool
     recommendations: List[str] = field(default_factory=list)
 
+
 class ToolRegistry:
-    """Central registry for managing tool information"""
-    
-    def __init__(self, config_path: Optional[str] = None):
+    """In-memory tool registry backed by a host-local runtime probe cache."""
+
+    def __init__(self, cache_path: Optional[str] = None):
         self.tools: Dict[str, ToolInfo] = {}
-        self.config_path = config_path or self._get_default_config_path()
-        # Runtime detection cache lives next to the config but is gitignored.
-        self.cache_path = str(Path(self.config_path).parent / ".tools_cache.json")
+        self.cache_path = cache_path or self._get_default_cache_path()
         self._lock = threading.RLock()
-        self._load_config()
-    
-    def _get_default_config_path(self) -> str:
-        """Get default configuration file path, preferring project-specific config"""
-        # First try project-specific configuration
-        project_config = Path('conf') / 'tools.json'
-        if project_config.exists():
-            return str(project_config)
-        
-        # Fall back to user-specific configuration
-        config_dir = Path.home() / ".iotsploit"
-        config_dir.mkdir(exist_ok=True)
-        return str(config_dir / "tools.json")
-    
-    def _load_config(self):
-        """Load curated tool definitions from the version-controlled config file."""
-        if os.path.exists(self.config_path):
-            try:
-                with open(self.config_path, 'r') as f:
-                    config = json.load(f)
-                known_fields = set(STATIC_TOOL_FIELDS) | set(RUNTIME_TOOL_FIELDS)
-                for tool_name, tool_data in config.get('tools', {}).items():
-                    # Tolerate legacy files that still carry runtime fields, and drop
-                    # any unknown keys so the ToolInfo constructor never fails.
-                    data = {k: v for k, v in tool_data.items() if k in known_fields}
-                    data.setdefault('name', tool_name)
-                    if isinstance(data.get('status'), str):
-                        try:
-                            data['status'] = ToolStatus(data['status'])
-                        except ValueError:
-                            data['status'] = ToolStatus.MISSING
-                    self.tools[tool_name] = ToolInfo(**data)
-                logger.info(f"Loaded {len(self.tools)} tool definitions from config")
-            except Exception as e:
-                logger.error(f"Failed to load tool config: {e}")
-        else:
-            self._create_default_config()
-        # Overlay machine-specific detection results from the runtime cache.
-        self._load_cache()
-    
-    def _create_default_config(self):
-        """Create default tool configuration"""
-        default_tools = {
-            'nmap': ToolInfo(
-                name='nmap',
-                aliases=['nmap'],
-                platforms=['linux', 'darwin', 'windows'],
-                min_version='7.0'
-            ),
-            'adb': ToolInfo(
-                name='adb',
-                aliases=['adb'],
-                platforms=['linux', 'darwin', 'windows']
-            ),
-            'openssl': ToolInfo(
-                name='openssl',
-                aliases=['openssl'],
-                platforms=['linux', 'darwin', 'windows']
-            ),
-            'binwalk': ToolInfo(
-                name='binwalk',
-                aliases=['binwalk'],
-                platforms=['linux', 'darwin']
-            ),
-            'john': ToolInfo(
-                name='john',
-                aliases=['john', 'john-the-ripper'],
-                platforms=['linux', 'darwin', 'windows']
-            ),
-            'hashcat': ToolInfo(
-                name='hashcat',
-                aliases=['hashcat'],
-                platforms=['linux', 'darwin', 'windows']
-            )
-        }
-        
-        for name, tool_info in default_tools.items():
-            self.tools[name] = tool_info
-        
-        self.save_config()
-    
-    def _load_cache(self):
-        """Overlay machine-specific detection results from the runtime cache onto
-        the loaded definitions. A missing or unreadable cache is normal."""
+        self._cache_overlay: Dict[str, Dict[str, Any]] = {}
+        self._load_cache_overlay()
+
+    def _get_default_cache_path(self) -> str:
+        """Store host-specific probe cache under ~/.iotsploit/, independent of cwd."""
+        cache_dir = Path.home() / ".iotsploit"
+        return str(cache_dir / ".tools_cache.json")
+
+    def _load_cache_overlay(self) -> None:
+        """Read machine-specific detection results from the runtime cache."""
         if not os.path.exists(self.cache_path):
             return
         try:
-            with open(self.cache_path, 'r') as f:
+            with open(self.cache_path, "r", encoding="utf-8") as f:
                 cache = json.load(f)
-        except Exception as e:
-            logger.warning(f"Ignoring unreadable tool cache {self.cache_path}: {e}")
+        except Exception as exc:
+            logger.warning("Ignoring unreadable tool cache %s: %s", self.cache_path, exc)
             return
-        for name, runtime in cache.get('tools', {}).items():
-            tool = self.tools.get(name)
-            if not tool:
-                continue
-            if 'path' in runtime:
-                tool.path = runtime['path']
-            if 'version' in runtime:
-                tool.version = runtime['version']
-            if 'last_checked' in runtime:
-                tool.last_checked = runtime['last_checked']
-            if isinstance(runtime.get('status'), str):
-                try:
-                    tool.status = ToolStatus(runtime['status'])
-                except ValueError:
-                    tool.status = ToolStatus.MISSING
-
-    def save_config(self):
-        """Persist the curated tool definitions (static fields only).
-
-        Detection results are intentionally excluded — they belong in the runtime
-        cache (see save_cache) so this version-controlled file stays stable across
-        hosts and process restarts. Call this only when a definition changes."""
-        try:
-            config = {
-                'tools': {
-                    name: {field: getattr(tool, field) for field in STATIC_TOOL_FIELDS}
-                    for name, tool in self.tools.items()
-                }
+        tools_cache = cache.get("tools", {})
+        if isinstance(tools_cache, dict):
+            self._cache_overlay = {
+                name: entry for name, entry in tools_cache.items() if isinstance(entry, dict)
             }
-            with open(self.config_path, 'w') as f:
-                json.dump(config, f, indent=2)
-            logger.debug(f"Saved tool definitions to {self.config_path}")
-        except Exception as e:
-            logger.error(f"Failed to save tool config: {e}")
-            import traceback
-            logger.debug(f"Save config traceback: {traceback.format_exc()}")
 
-    def save_cache(self):
-        """Persist machine-specific detection results to the gitignored runtime cache.
+    def apply_cached_runtime(self, tool_info: ToolInfo) -> None:
+        """Overlay cached probe fields onto ``tool_info`` when available."""
+        runtime = self._cache_overlay.get(tool_info.name)
+        if not runtime:
+            return
+        if "path" in runtime and tool_info.path is None:
+            tool_info.path = runtime["path"]
+        if "version" in runtime and tool_info.version is None:
+            tool_info.version = runtime["version"]
+        if "last_checked" in runtime and tool_info.last_checked is None:
+            tool_info.last_checked = runtime["last_checked"]
+        if isinstance(runtime.get("status"), str):
+            try:
+                tool_info.status = ToolStatus(runtime["status"])
+            except ValueError:
+                tool_info.status = ToolStatus.MISSING
 
-        path/version/status/last_checked differ per host and change on every probe,
-        so they must never land in the version-controlled tools.json."""
+    def save_cache(self) -> None:
+        """Persist machine-specific detection results to the runtime cache."""
         try:
-            cache = {
-                'tools': {
-                    name: {
-                        'path': tool.path,
-                        'version': tool.version,
-                        'status': tool.status.value if hasattr(tool.status, 'value') else str(tool.status),
-                        'last_checked': tool.last_checked,
+            with self._lock:
+                cache = {
+                    "tools": {
+                        name: {
+                            "path": tool.path,
+                            "version": tool.version,
+                            "status": tool.status.value if hasattr(tool.status, "value") else str(tool.status),
+                            "last_checked": tool.last_checked,
+                        }
+                        for name, tool in self.tools.items()
                     }
-                    for name, tool in self.tools.items()
                 }
-            }
-            Path(self.cache_path).parent.mkdir(parents=True, exist_ok=True)
-            # Guarded by self._lock against threads, but not against multiple
-            # processes sharing one cache file. TODO: add file locking if iotsploit
-            # is ever run as concurrent processes against the same cache.
-            with open(self.cache_path, 'w') as f:
-                json.dump(cache, f, indent=2)
-            logger.debug(f"Saved tool runtime cache to {self.cache_path}")
-        except Exception as e:
-            logger.error(f"Failed to save tool cache: {e}")
-    
-    def register_tool(self, tool_info: ToolInfo, save_config: bool = True):
-        """Register a new tool"""
+                self._cache_overlay = dict(cache["tools"])
+                Path(self.cache_path).parent.mkdir(parents=True, exist_ok=True)
+                with open(self.cache_path, "w", encoding="utf-8") as f:
+                    json.dump(cache, f, indent=2)
+            logger.debug("Saved tool runtime cache to %s", self.cache_path)
+        except Exception as exc:
+            logger.error("Failed to save tool cache: %s", exc)
+
+    def clear_cache_overlay(self) -> None:
+        """Discard in-memory cache overlay entries."""
+        with self._lock:
+            self._cache_overlay.clear()
+
+    def register_tool(self, tool_info: ToolInfo) -> None:
+        """Register or replace a tool in memory."""
         with self._lock:
             self.tools[tool_info.name] = tool_info
-            if save_config:
-                self.save_config()
-    
-    def get_tool(self, name: str) -> Optional[ToolInfo]:
-        """Get tool information by name or alias"""
+
+    def unregister_tool(self, name: str) -> bool:
+        """Remove a tool from the in-memory registry."""
         with self._lock:
-            # Direct name match
+            removed = self.tools.pop(name, None)
+            self._cache_overlay.pop(name, None)
+            return removed is not None
+
+    def get_tool(self, name: str) -> Optional[ToolInfo]:
+        """Get tool information by name or alias."""
+        with self._lock:
             if name in self.tools:
                 return self.tools[name]
-            
-            # Alias match
+
             for tool in self.tools.values():
                 if name in tool.aliases:
                     return tool
-            
+
             return None
-    
+
     def list_tools(self) -> List[ToolInfo]:
-        """List all registered tools"""
+        """List all registered tools."""
         with self._lock:
             return list(self.tools.values())
 
+
 class PathResolver:
-    """Resolves tool paths across different platforms"""
-    
+    """Resolves tool paths across different platforms."""
+
     def __init__(self):
         self.platform = platform.system().lower()
         self.search_paths = self._get_search_paths()
         self._path_cache: Dict[str, str] = {}
-    
+
+    def clear_cache(self) -> None:
+        """Clear cached path resolutions and refresh search paths from PATH."""
+        self._path_cache.clear()
+        self.search_paths = self._get_search_paths()
+
     def _get_search_paths(self) -> List[str]:
-        """Get platform-specific search paths"""
-        paths = []
-        
-        # System PATH
-        system_path = os.environ.get('PATH', '')
+        """Get platform-specific search paths."""
+        paths: List[str] = []
+
+        system_path = os.environ.get("PATH", "")
         if system_path:
             paths.extend(system_path.split(os.pathsep))
-        
-        # Platform-specific paths
-        if self.platform == 'linux':
+
+        if self.platform == "linux":
             paths.extend([
-                '/usr/bin', '/usr/local/bin', '/bin', '/sbin',
-                '/usr/sbin', '/usr/local/sbin', '/opt/bin'
+                "/usr/bin", "/usr/local/bin", "/bin", "/sbin",
+                "/usr/sbin", "/usr/local/sbin", "/opt/bin",
             ])
-        elif self.platform == 'darwin':  # macOS
+        elif self.platform == "darwin":
             paths.extend([
-                '/usr/bin', '/usr/local/bin', '/bin', '/sbin',
-                '/usr/sbin', '/opt/homebrew/bin', '/usr/local/sbin'
+                "/usr/bin", "/usr/local/bin", "/bin", "/sbin",
+                "/usr/sbin", "/opt/homebrew/bin", "/usr/local/sbin",
             ])
-        elif self.platform == 'windows':
+        elif self.platform == "windows":
             paths.extend([
-                'C:\\Windows\\System32', 'C:\\Windows',
-                'C:\\Program Files', 'C:\\Program Files (x86)'
+                "C:\\Windows\\System32", "C:\\Windows",
+                "C:\\Program Files", "C:\\Program Files (x86)",
             ])
-        
-        # User-specific paths
+
         home = Path.home()
         paths.extend([
-            str(home / 'bin'),
-            str(home / '.local' / 'bin'),
-            str(home / 'go' / 'bin')
+            str(home / "bin"),
+            str(home / ".local" / "bin"),
+            str(home / "go" / "bin"),
         ])
-        
+
         return [p for p in paths if p and os.path.exists(p)]
-    
-    def resolve_tool_path(self, tool_name: str, aliases: List[str] = None) -> Optional[str]:
-        """Resolve the full path to a tool"""
-        # Check cache first
+
+    def resolve_tool_path(self, tool_name: str, aliases: Optional[List[str]] = None) -> Optional[str]:
+        """Resolve the full path to a tool."""
         cache_key = f"{tool_name}:{','.join(aliases or [])}"
         if cache_key in self._path_cache:
             cached_path = self._path_cache[cache_key]
-            if os.path.exists(cached_path):
+            if self._validate_executable(cached_path):
                 return cached_path
-            else:
-                # Remove invalid cache entry
-                del self._path_cache[cache_key]
-        
-        # Try tool name and aliases
+            del self._path_cache[cache_key]
+
         names_to_try = [tool_name] + (aliases or [])
-        
+
         for name in names_to_try:
-            # Try shutil.which first (respects PATH)
             path = shutil.which(name)
             if path and self._validate_executable(path):
                 self._path_cache[cache_key] = path
                 return path
-            
-            # Manual search in known paths
+
             for search_path in self.search_paths:
                 potential_path = os.path.join(search_path, name)
-                
-                # Add .exe extension on Windows
-                if self.platform == 'windows' and not potential_path.endswith('.exe'):
-                    potential_path += '.exe'
-                
+
+                if self.platform == "windows" and not potential_path.endswith(".exe"):
+                    potential_path += ".exe"
+
                 if os.path.exists(potential_path) and self._validate_executable(potential_path):
                     self._path_cache[cache_key] = potential_path
                     return potential_path
-        
+
         return None
-    
+
     def _validate_executable(self, path: str) -> bool:
-        """Validate that a path points to an executable file"""
+        """Validate that a path points to an executable file."""
         try:
             return os.path.isfile(path) and os.access(path, os.X_OK)
         except (OSError, PermissionError):
             return False
 
+
 class ToolValidator:
-    """Validates tool availability and versions"""
-    
+    """Validates tool availability and versions."""
+
     def __init__(self, path_resolver: PathResolver):
         self.path_resolver = path_resolver
-    
-    def validate_tool(self, tool_info: ToolInfo) -> ToolInfo:
-        """Validate a tool and update its status"""
-        # Check if tool is supported on current platform
+
+    def validate_tool(self, tool_info: ToolInfo, *, force_refresh: bool = False) -> ToolInfo:
+        """Validate a tool and update its runtime status.
+
+        When ``force_refresh`` is True, cached path and version values are
+        cleared first so binaries moved on disk or upgraded in place are
+        rediscovered cleanly. Even on a normal validation, a previously cached
+        path that no longer exists on disk is cleared and re-resolved.
+        """
         current_platform = platform.system().lower()
         if current_platform not in tool_info.platforms:
+            tool_info.path = None
+            tool_info.version = None
             tool_info.status = ToolStatus.INVALID
+            tool_info.last_checked = time.time()
             return tool_info
-        
-        # Resolve tool path
+
+        if force_refresh or (tool_info.path and not os.path.exists(tool_info.path)):
+            tool_info.path = None
+            tool_info.version = None
+            tool_info.last_checked = None
+
         if not tool_info.path:
             tool_info.path = self.path_resolver.resolve_tool_path(
                 tool_info.name, tool_info.aliases
             )
-        
+
         if not tool_info.path:
+            tool_info.version = None
             tool_info.status = ToolStatus.MISSING
+            tool_info.last_checked = time.time()
             return tool_info
-        
-        # Validate executable permissions
+
         if not os.access(tool_info.path, os.X_OK):
+            tool_info.version = None
             tool_info.status = ToolStatus.PERMISSION_DENIED
+            tool_info.last_checked = time.time()
             return tool_info
-        
-        # Get and validate version
+
         try:
             version = self._get_tool_version(tool_info)
             if version:
@@ -399,503 +417,712 @@ class ToolValidator:
                 else:
                     tool_info.status = ToolStatus.VERSION_MISMATCH
             else:
-                tool_info.status = ToolStatus.AVAILABLE  # Version check failed but tool exists
-        except Exception as e:
-            logger.warning(f"Version check failed for {tool_info.name}: {e}")
-            tool_info.status = ToolStatus.AVAILABLE  # Assume available if version check fails
-        
+                tool_info.version = None
+                tool_info.status = ToolStatus.AVAILABLE
+        except Exception as exc:
+            logger.warning("Version check failed for %s: %s", tool_info.name, exc)
+            tool_info.status = ToolStatus.AVAILABLE
+
         tool_info.last_checked = time.time()
         return tool_info
-    
+
     def _get_tool_version(self, tool_info: ToolInfo) -> Optional[str]:
-        """Get tool version"""
+        """Get tool version."""
         version_commands = [
-            ['--version'],
-            ['-v'],
-            ['-V'],
-            ['version'],
-            ['--help']  # Some tools only show version in help
+            ["--version"],
+            ["-v"],
+            ["-V"],
+            ["version"],
+            ["--help"],
         ]
-        
+
         for cmd_args in version_commands:
             try:
                 result = subprocess.run(
                     [tool_info.path] + cmd_args,
                     capture_output=True,
                     text=True,
-                    timeout=10
+                    timeout=10,
                 )
-                
-                # Look for version in stdout or stderr
+
                 output = result.stdout + result.stderr
                 version = self._extract_version(output)
                 if version:
                     return version
-                    
+
             except (subprocess.TimeoutExpired, subprocess.SubprocessError, FileNotFoundError):
                 continue
-        
+
         return None
-    
+
     def _extract_version(self, output: str) -> Optional[str]:
-        """Extract version number from command output"""
-        import re
-        
-        # Common version patterns
+        """Extract version number from command output."""
         patterns = [
-            r'version\s+(\d+\.\d+(?:\.\d+)?)',
-            r'v(\d+\.\d+(?:\.\d+)?)',
-            r'(\d+\.\d+(?:\.\d+)?)',
-            r'Version:\s*(\d+\.\d+(?:\.\d+)?)'
+            r"version\s+(\d+\.\d+(?:\.\d+)?)",
+            r"v(\d+\.\d+(?:\.\d+)?)",
+            r"(\d+\.\d+(?:\.\d+)?)",
+            r"Version:\s*(\d+\.\d+(?:\.\d+)?)",
         ]
-        
+
         for pattern in patterns:
             match = re.search(pattern, output, re.IGNORECASE)
             if match:
                 return match.group(1)
-        
+
         return None
-    
+
     def _check_version_compatibility(self, tool_info: ToolInfo) -> bool:
-        """Check if tool version meets requirements"""
+        """Check if tool version meets requirements."""
         if not tool_info.version:
-            return True  # No version info, assume compatible
-        
+            return True
+
         try:
             from packaging import version
+
             tool_version = version.parse(tool_info.version)
-            
+
             if tool_info.min_version:
                 min_ver = version.parse(tool_info.min_version)
                 if tool_version < min_ver:
                     return False
-            
+
             if tool_info.max_version:
                 max_ver = version.parse(tool_info.max_version)
                 if tool_version > max_ver:
                     return False
-            
+
             return True
         except Exception:
-            # If version parsing fails, assume compatible
             return True
 
+
 class ToolExecutor:
-    """Executes tools with proper environment and error handling"""
-    
+    """Executes tools with proper environment and error handling."""
+
     def __init__(self, tool_registry: ToolRegistry, validator: ToolValidator):
         self.registry = tool_registry
         self.validator = validator
         self.backend_manager = get_execution_backend_manager()
-    
-    def execute_tool(self, tool_name: str, args: List[str], 
-                    working_dir: Optional[str] = None,
-                    env: Optional[Dict[str, str]] = None,
-                    timeout: Optional[int] = None,
-                    backend: Optional[str] = None) -> ExecutionResult:
-        """Execute a tool with given arguments"""
-        
-        # Get tool info
+
+    def execute_tool(
+        self,
+        tool_name: str,
+        args: List[str],
+        working_dir: Optional[str] = None,
+        env: Optional[Dict[str, str]] = None,
+        timeout: Optional[int] = None,
+        backend: Optional[str] = None,
+    ) -> ExecutionResult:
+        """Execute a tool with given arguments."""
         tool_info = self.registry.get_tool(tool_name)
         if not tool_info:
             raise ValueError(f"Tool '{tool_name}' not found in registry")
-        
-        # Validate tool
+
         tool_info = self.validator.validate_tool(tool_info)
         if tool_info.status != ToolStatus.AVAILABLE:
             raise RuntimeError(f"Tool '{tool_name}' is not available: {tool_info.status.value}")
-        
-        logger.info(f"Executing: {tool_info.path} {' '.join(args)}")
-        
-        # Execute using backend manager
+
+        logger.info("Executing: %s %s", tool_info.path, " ".join(args))
+
         return self.backend_manager.execute(
             tool_path=tool_info.path,
             args=args,
             backend=backend,
             working_dir=working_dir,
             env=env,
-                timeout=timeout
-            )
+            timeout=timeout,
+        )
+
 
 class ToolManager:
-    """Main tool management interface"""
-    
-    def __init__(self, config_path: Optional[str] = None):
-        self.registry = ToolRegistry(config_path)
+    """Main tool management interface with code-derived ownership tracking."""
+
+    def __init__(self, cache_path: Optional[str] = None):
+        self.registry = ToolRegistry(cache_path=cache_path)
         self.path_resolver = PathResolver()
         self.validator = ToolValidator(self.path_resolver)
         self.executor = ToolExecutor(self.registry, self.validator)
-        self.config_manager = get_tool_config_manager()
         self.backend_manager = get_execution_backend_manager()
         self.queue_manager = get_execution_queue()
-        # Initialize tools from JSON configuration
-        self._initialize_tools()
-    
-    def discover_tools(self) -> Dict[str, ToolStatus]:
-        """Discover and validate all registered tools"""
-        results = {}
-        
-        for tool_name, tool_info in self.registry.tools.items():
-            validated_tool = self.validator.validate_tool(tool_info)
-            self.registry.tools[tool_name] = validated_tool
-            results[tool_name] = validated_tool.status
+        # Maps tool_name -> {owner_key -> {"display", "namespace", "platforms"}}
+        self._derived_owners: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        # Tools registered directly without an owner (retained across syncs)
+        self._manual_tools: set[str] = set()
+        self._sync_callback: Optional[Callable[[], None]] = None
+        self._lock = threading.RLock()
+
+    def set_sync_callback(self, callback: Optional[Callable[[], None]]) -> None:
+        """Register a callback invoked on reload_configurations()."""
+        self._sync_callback = callback
+
+    def _current_platform(self) -> str:
+        return platform.system().lower()
+
+    def is_applicable(self, tool: ToolInfo | str) -> bool:
+        """Return True if ``tool`` applies to the current host platform."""
+        tool_info = self.registry.get_tool(tool) if isinstance(tool, str) else tool
+        if not tool_info:
+            return False
+        return self._current_platform() in tool_info.platforms
+
+    def get_applicable_tools(self) -> List[ToolInfo]:
+        """Return all registered tools supported on the current host platform."""
+        return [
+            tool for tool in self.registry.list_tools() if self.is_applicable(tool)
+        ]
+
+    # ========== Ownership & Derivation ==========
+
+    def sync_from_requirements(
+        self,
+        plugin_requirements: Optional[Dict[str, Sequence[str]]] = None,
+        driver_requirements: Optional[Dict[str, Sequence[str]]] = None,
+        firmware_tools: Optional[Dict[str, Sequence[str]]] = None,
+        *,
+        probe: bool = True,
+    ) -> Dict[str, ToolInfo]:
+        """Reconcile derived tools from declared plugin, driver, and firmware requirements.
+
+        Only namespaces explicitly passed (not ``None``) are replaced. Shared
+        binaries merge their ``used_by`` owners and platform constraints; a
+        derived tool is removed only when its last owner disappears.
+        """
+        namespace_inputs: List[tuple[str, Dict[str, Sequence[str]]]] = []
+        if plugin_requirements is not None:
+            namespace_inputs.append(("plugin", plugin_requirements))
+        if driver_requirements is not None:
+            namespace_inputs.append(("driver", driver_requirements))
+        if firmware_tools is not None:
+            namespace_inputs.append(("firmware", firmware_tools))
+
+        with self._lock:
+            for namespace, owner_map in namespace_inputs:
+                # Drop stale owner entries for this namespace first.
+                for owners in self._derived_owners.values():
+                    for key in [k for k, spec in owners.items() if spec["namespace"] == namespace]:
+                        del owners[key]
+
+                # Add current owner declarations for this namespace.
+                for owner_name, requirements in owner_map.items():
+                    reqs = tuple(requirements or ())
+                    explicit_platforms = [
+                        value
+                        for req in reqs
+                        for kind, sep, value in (req.partition(":"),)
+                        if sep and kind == "platform" and value in _VALID_PLATFORMS
+                    ]
+                    owner_platforms = _order_platforms(explicit_platforms) if explicit_platforms else None
+
+                    for req in reqs:
+                        kind, sep, value = req.partition(":")
+                        if not sep or kind != "binary" or not value:
+                            continue
+                        tool_name = value.strip()
+                        if not tool_name:
+                            continue
+                        owner_key = f"{namespace}:{owner_name}"
+                        self._derived_owners.setdefault(tool_name, {})[owner_key] = {
+                            "display": owner_name,
+                            "namespace": namespace,
+                            "platforms": owner_platforms,
+                        }
+
+            revalidated = self._reconcile_derived_tools(probe=probe)
+
+        if revalidated:
+            self.registry.save_cache()
+
+        return dict(self.registry.tools)
+
+    def unregister_owner(self, owner: str) -> List[str]:
+        """Remove a single owner and prune any derived tool whose last owner disappeared.
+
+        ``owner`` may be a namespaced key (e.g. ``"plugin:nmap_scan"``) or a
+        plain owner name (e.g. ``"nmap_scan"``). Returns names of removed tools.
+        """
+        removed_tools: List[str] = []
+        with self._lock:
+            before = set(self.registry.tools.keys())
+            for owners in self._derived_owners.values():
+                for key in list(owners.keys()):
+                    if key == owner or owners[key]["display"] == owner:
+                        del owners[key]
+            self._reconcile_derived_tools(probe=False)
+            after = set(self.registry.tools.keys())
+            removed_tools = sorted(before - after)
+        if removed_tools:
+            self.registry.save_cache()
+        return removed_tools
+
+    def _reconcile_derived_tools(self, *, probe: bool) -> int:
+        """Rebuild registry entries from ``_derived_owners``. Caller holds ``_lock``."""
+        now = time.time()
+        revalidated = 0
+
+        for tool_name in list(self._derived_owners.keys()):
+            owners = self._derived_owners[tool_name]
+            if not owners:
+                del self._derived_owners[tool_name]
+                if tool_name not in self._manual_tools:
+                    self.registry.unregister_tool(tool_name)
+                else:
+                    existing = self.registry.get_tool(tool_name)
+                    if existing:
+                        existing.used_by = []
+                        existing.source = "manual"
+                continue
+
+            used_by = sorted({spec["display"] for spec in owners.values()})
+            defaults = default_tool_metadata(tool_name, used_by=used_by)
+
+            merged_platforms: set[str] = set()
+            for spec in owners.values():
+                if spec["platforms"] is not None:
+                    merged_platforms.update(spec["platforms"])
+                else:
+                    merged_platforms.update(defaults["platforms"])
+            platforms = _order_platforms(list(merged_platforms))
+
+            namespaces = {spec["namespace"] for spec in owners.values()}
+            if "plugin" in namespaces:
+                source = "plugin_requires"
+            elif "driver" in namespaces:
+                source = "driver_requires"
+            else:
+                source = "firmware"
+
+            existing = self.registry.tools.get(tool_name)
+            if existing is not None:
+                platforms_changed = existing.platforms != platforms
+                existing.used_by = used_by
+                existing.platforms = platforms
+                existing.source = source
+                if not existing.description:
+                    existing.description = defaults["description"]
+                if not existing.install_hint:
+                    existing.install_hint = defaults["install_hint"]
+                if not existing.min_version and defaults["min_version"]:
+                    existing.min_version = defaults["min_version"]
+                if not existing.aliases and defaults["aliases"]:
+                    existing.aliases = list(defaults["aliases"])
+                tool_info = existing
+                needs_probe = (
+                    platforms_changed
+                    or not tool_info.last_checked
+                    or (now - tool_info.last_checked) >= TOOL_CACHE_TTL_SECONDS
+                    or (tool_info.path is not None and not os.path.exists(tool_info.path))
+                )
+            else:
+                tool_info = ToolInfo(
+                    name=tool_name,
+                    aliases=list(defaults["aliases"]),
+                    platforms=platforms,
+                    min_version=defaults["min_version"],
+                    max_version=defaults["max_version"],
+                    description=defaults["description"],
+                    required=False,
+                    install_hint=defaults["install_hint"],
+                    source=source,
+                    used_by=used_by,
+                )
+                self.registry.apply_cached_runtime(tool_info)
+                self.registry.register_tool(tool_info)
+                needs_probe = (
+                    not tool_info.last_checked
+                    or (now - tool_info.last_checked) >= TOOL_CACHE_TTL_SECONDS
+                    or (tool_info.path is not None and not os.path.exists(tool_info.path))
+                    or not self.is_applicable(tool_info)
+                )
+
+            if probe and needs_probe:
+                self.registry.tools[tool_name] = self.validator.validate_tool(tool_info)
+                revalidated += 1
+
+        return revalidated
+
+    # ========== Discovery & Execution ==========
+
+    def discover_tools(self, *, force_refresh: bool = False) -> Dict[str, ToolStatus]:
+        """Discover and validate all registered tools.
+
+        Pass ``force_refresh=True`` to clear cached path resolutions and
+        re-probe every binary from scratch.
+        """
+        results: Dict[str, ToolStatus] = {}
+        with self._lock:
+            if force_refresh:
+                self.path_resolver.clear_cache()
+                self.registry.clear_cache_overlay()
+
+            for tool_name, tool_info in list(self.registry.tools.items()):
+                validated_tool = self.validator.validate_tool(
+                    tool_info, force_refresh=force_refresh
+                )
+                self.registry.tools[tool_name] = validated_tool
+                results[tool_name] = validated_tool.status
 
         self.registry.save_cache()
         return results
-    
-    def get_tool_status(self, tool_name: str) -> Optional[ToolStatus]:
-        """Get the status of a specific tool"""
+
+    def get_tool_status(self, tool_name: str, *, force_refresh: bool = False) -> Optional[ToolStatus]:
+        """Get the status of a specific tool."""
         tool_info = self.registry.get_tool(tool_name)
         if not tool_info:
             return None
-        
-        # Refresh status if not checked recently
-        if not tool_info.last_checked or (time.time() - tool_info.last_checked) > TOOL_CACHE_TTL_SECONDS:
-            tool_info = self.validator.validate_tool(tool_info)
+
+        stale = (
+            force_refresh
+            or not tool_info.last_checked
+            or (time.time() - tool_info.last_checked) > TOOL_CACHE_TTL_SECONDS
+            or (tool_info.path is not None and not os.path.exists(tool_info.path))
+        )
+        if stale:
+            if force_refresh:
+                self.path_resolver.clear_cache()
+            tool_info = self.validator.validate_tool(tool_info, force_refresh=force_refresh)
             self.registry.tools[tool_info.name] = tool_info
             self.registry.save_cache()
 
         return tool_info.status
-    
+
     def execute(self, tool_name: str, args: List[str], **kwargs) -> ExecutionResult:
-        """Execute a tool with arguments"""
+        """Execute a tool with arguments."""
         return self.executor.execute_tool(tool_name, args, **kwargs)
-    
+
     def is_available(self, tool_name: str) -> bool:
-        """Check if a tool is available for use"""
+        """Check if a tool is available for use."""
         status = self.get_tool_status(tool_name)
         return status == ToolStatus.AVAILABLE
-    
+
     def list_available_tools(self) -> List[str]:
-        """List all available tools"""
-        available = []
-        for tool_name in self.registry.tools.keys():
-            if self.is_available(tool_name):
-                available.append(tool_name)
-        return available
-    
-    def add_tool(self, name: str, path: Optional[str] = None, 
-                aliases: List[str] = None, save_config: bool = True, **kwargs) -> bool:
-        """Add a new tool to the registry"""
-        tool_info = ToolInfo(
-            name=name,
-            path=path,
-            aliases=aliases or [],
-            **kwargs
-        )
-        
-        # Validate the tool
-        validated_tool = self.validator.validate_tool(tool_info)
-        self.registry.register_tool(validated_tool, save_config=save_config)
-        if save_config:
-            # Persisting a new tool also persists its freshly-probed runtime state.
-            self.registry.save_cache()
+        """List all available tools on the current platform."""
+        return [
+            tool.name for tool in self.get_applicable_tools() if self.is_available(tool.name)
+        ]
 
-        return validated_tool.status == ToolStatus.AVAILABLE
-    
-    # ========== Methods from ToolCategoryManager ==========
-    
-    def _initialize_tools(self):
-        """Validate registered tools, honoring the runtime cache so tools probed
-        recently are not re-probed on every startup."""
-        logger.info("Initializing tools from configuration")
+    def add_tool(
+        self,
+        name: str,
+        path: Optional[str] = None,
+        aliases: Optional[List[str]] = None,
+        save_config: bool = False,
+        *,
+        owner: Optional[str] = None,
+        source: str = "manual",
+        required: bool = False,
+        description: Optional[str] = None,
+        install_hint: Optional[str] = None,
+        platforms: Optional[List[str]] = None,
+        min_version: Optional[str] = None,
+        max_version: Optional[str] = None,
+        **kwargs,
+    ) -> bool:
+        """Register a tool in memory and probe its availability.
 
-        # The registry already loaded curated definitions (and any cached runtime
-        # state) from tools.json. If it came up empty, fall back to the category
-        # manager as the definition source.
-        if not self.registry.tools:
-            for tool_config in self.config_manager.get_tools_by_category("tools"):
-                try:
-                    self.registry.tools[tool_config.name] = ToolInfo(
-                        name=tool_config.name,
-                        path=tool_config.path,
-                        aliases=tool_config.aliases or [],
-                        min_version=tool_config.min_version,
-                        platforms=tool_config.platforms or ["linux", "darwin", "windows"],
-                    )
-                except Exception as e:
-                    logger.error(f"Error adding tool {tool_config.name}: {e}")
+        ``save_config`` is retained as an ignored compatibility parameter now
+        that static tool definitions are code-derived rather than written to
+        ``conf/tools.json``.
+        """
+        del save_config
+        defaults = default_tool_metadata(name, used_by=[owner] if owner else ())
 
-        now = time.time()
-        revalidated = 0
-        for name, tool_info in list(self.registry.tools.items()):
-            # Skip tools whose cached detection result is still fresh.
-            if tool_info.last_checked and (now - tool_info.last_checked) < TOOL_CACHE_TTL_SECONDS:
-                continue
-            self.registry.tools[name] = self.validator.validate_tool(tool_info)
-            revalidated += 1
-
-        # Only touch the runtime cache when something was actually re-probed.
-        if revalidated:
-            self.registry.save_cache()
-        logger.info(
-            f"Initialized {len(self.registry.tools)} tools ({revalidated} re-probed)"
-        )
-    
-    def get_category_info(self) -> CategoryInfo:
-        """Get category information from JSON config"""
-        # Try to get from tools.json in conf directory first, then fallback
-        tools_file = Path('conf') / 'tools.json'
-        if not tools_file.exists():
-            tools_file = self.config_manager.config_dir / "tools.json"
-        
-        if tools_file.exists():
-            try:
-                with open(tools_file, 'r', encoding='utf-8') as f:
-                    tools_data = json.load(f)
-                
-                # Handle tools field, support dict or list format
-                tools_section = tools_data.get('tools', [])
-                all_tools = []
-                
-                if isinstance(tools_section, dict):
-                    # tools field is dict format: {"tool_name": {...}, ...}
-                    all_tools = list(tools_section.keys())
-                elif isinstance(tools_section, list):
-                    # tools field is list format: [{"name": "tool_name", ...}, ...]
-                    all_tools = [tool.get('name', 'unknown') for tool in tools_section if isinstance(tool, dict)]
-                
-                return CategoryInfo(
-                    name=tools_data.get('name', 'IoTSploit Tools'),
-                    description=tools_data.get('description', 'All tools for IoTSploit'),
-                    tools=all_tools
+        with self._lock:
+            existing = self.registry.tools.get(name)
+            if owner is not None:
+                namespace = (
+                    "plugin"
+                    if source == "plugin_requires"
+                    else "driver"
+                    if source == "driver_requires"
+                    else "firmware"
+                    if source == "firmware"
+                    else "manual"
                 )
-            except Exception as e:
-                logger.error(f"Error reading tools.json: {e}")
-        
-        # Fallback
+                owner_key = f"{namespace}:{owner}"
+                self._derived_owners.setdefault(name, {})[owner_key] = {
+                    "display": owner,
+                    "namespace": namespace,
+                    "platforms": _order_platforms(platforms) if platforms else None,
+                }
+            else:
+                self._manual_tools.add(name)
+
+            used_by = (
+                sorted({spec["display"] for spec in self._derived_owners.get(name, {}).values()})
+                if name in self._derived_owners
+                else (list(existing.used_by) if existing else [])
+            )
+
+            merged_platforms = _order_platforms(platforms) if platforms else (
+                list(existing.platforms) if existing else list(defaults["platforms"])
+            )
+
+            tool_info = ToolInfo(
+                name=name,
+                path=path if path is not None else (existing.path if existing else None),
+                aliases=aliases if aliases is not None else (
+                    list(existing.aliases) if existing else list(defaults["aliases"])
+                ),
+                platforms=merged_platforms,
+                min_version=min_version if min_version is not None else (
+                    existing.min_version if existing else defaults["min_version"]
+                ),
+                max_version=max_version if max_version is not None else (
+                    existing.max_version if existing else defaults["max_version"]
+                ),
+                description=description or (existing.description if existing else defaults["description"]),
+                required=required or (existing.required if existing else False),
+                install_hint=install_hint or (existing.install_hint if existing else defaults["install_hint"]),
+                source=source if source != "manual" or existing is None else existing.source,
+                used_by=used_by,
+                **kwargs,
+            )
+
+            validated_tool = self.validator.validate_tool(tool_info)
+            self.registry.register_tool(validated_tool)
+
+        self.registry.save_cache()
+        return validated_tool.status == ToolStatus.AVAILABLE
+
+    def remove_tool(self, name: str) -> bool:
+        """Remove a tool from the in-memory registry and ownership table."""
+        with self._lock:
+            self._derived_owners.pop(name, None)
+            self._manual_tools.discard(name)
+            removed = self.registry.unregister_tool(name)
+        if removed:
+            self.registry.save_cache()
+        return removed
+
+    # ========== Status, Health & Metadata ==========
+
+    def get_category_info(self) -> CategoryInfo:
+        """Return category metadata derived from applicable registered tools."""
+        applicable_names = [tool.name for tool in self.get_applicable_tools()]
         return CategoryInfo(
             name="IoTSploit Tools",
-            description="All tools for IoTSploit security testing",
-            tools=[]
+            description="External binaries derived from loaded plugins, drivers, and firmware programmers",
+            tools=applicable_names,
         )
-    
+
     def get_available_tools(self) -> List[str]:
-        """Get list of available tools"""
-        category_info = self.get_category_info()
-        available = []
-        
-        for tool_name in category_info.tools:
-            if self.is_available(tool_name):
-                available.append(tool_name)
-        
-        return available
-    
+        """Get list of available tools applicable to this host."""
+        return [
+            tool.name for tool in self.get_applicable_tools() if self.is_available(tool.name)
+        ]
+
     def get_missing_tools(self) -> List[str]:
-        """Get list of missing tools"""
-        category_info = self.get_category_info()
-        missing = []
-        
-        for tool_name in category_info.tools:
-            if not self.is_available(tool_name):
-                missing.append(tool_name)
-        
-        return missing
-    
+        """Get list of missing tools applicable to this host."""
+        return [
+            tool.name for tool in self.get_applicable_tools() if not self.is_available(tool.name)
+        ]
+
     def get_required_tools(self) -> List[str]:
-        """Get list of required tools"""
-        category_info = self.get_category_info()
-        required = []
-        
-        for tool_name in category_info.tools:
-            tool_config = self.get_tool_config(tool_name)
-            if tool_config and tool_config.required:
-                required.append(tool_name)
-        
-        return required
-    
+        """Get list of system-wide required tools applicable to this host."""
+        return [
+            tool.name for tool in self.get_applicable_tools() if tool.required
+        ]
+
     def get_optional_tools(self) -> List[str]:
-        """Get list of optional tools"""
-        category_info = self.get_category_info()
-        optional = []
-        
-        for tool_name in category_info.tools:
-            tool_config = self.get_tool_config(tool_name)
-            if tool_config and not tool_config.required:
-                optional.append(tool_name)
-        
-        return optional
-    
+        """Get list of optional tools applicable to this host."""
+        return [
+            tool.name for tool in self.get_applicable_tools() if not tool.required
+        ]
+
     def validate_tools(self) -> Dict[str, Any]:
-        """Validate all tools"""
-        category_info = self.get_category_info()
-        required_tools = self.get_required_tools()
-        
-        results = {
-            'total_tools': len(category_info.tools),
-            'available_tools': [],
-            'missing_tools': [],
-            'required_missing': [],
-            'can_operate': True
+        """Validate all tools applicable to the current host platform."""
+        applicable = self.get_applicable_tools()
+        results: Dict[str, Any] = {
+            "total_tools": len(applicable),
+            "available_tools": [],
+            "missing_tools": [],
+            "required_missing": [],
+            "can_operate": True,
         }
-        
-        for tool_name in category_info.tools:
-            if self.is_available(tool_name):
-                results['available_tools'].append(tool_name)
+
+        for tool in applicable:
+            if self.is_available(tool.name):
+                results["available_tools"].append(tool.name)
             else:
-                results['missing_tools'].append(tool_name)
-                if tool_name in required_tools:
-                    results['required_missing'].append(tool_name)
-        
-        # Check if we can operate
-        results['can_operate'] = len(results['required_missing']) == 0
-        
+                results["missing_tools"].append(tool.name)
+                if tool.required:
+                    results["required_missing"].append(tool.name)
+
+        results["can_operate"] = len(results["required_missing"]) == 0
         return results
-    
-    def get_tool_config(self, tool_name: str) -> Optional[ToolConfig]:
-        """Get tool configuration from JSON"""
-        return self.config_manager.get_tool_config(tool_name)
-    
+
     def get_install_hints(self) -> Dict[str, str]:
-        """Get installation hints for missing tools"""
-        missing_tools = self.get_missing_tools()
-        hints = {}
-        
-        for tool_name in missing_tools:
-            tool_config = self.get_tool_config(tool_name)
-            if tool_config and tool_config.install_hint:
-                hints[tool_name] = tool_config.install_hint
-        
+        """Get installation hints for missing tools applicable to this host."""
+        hints: Dict[str, str] = {}
+        for tool_name in self.get_missing_tools():
+            tool_info = self.registry.get_tool(tool_name)
+            if tool_info and tool_info.install_hint:
+                hints[tool_name] = tool_info.install_hint
         return hints
-    
-    def reload_configurations(self):
-        """Reload all configurations from JSON files"""
-        self.config_manager.reload_configs()
-        self._initialize_tools()
-        logger.info("Reloaded all tool configurations from JSON files")
-    
+
+    def reload_configurations(self) -> None:
+        """Re-sync tool declarations (if wired) and force a fresh binary probe."""
+        if self._sync_callback is not None:
+            self._sync_callback()
+        self.discover_tools(force_refresh=True)
+        logger.info("Refreshed derived tool registry and binary probes")
+
     def get_config_stats(self) -> Dict[str, Any]:
-        """Get statistics about tool configurations"""
-        return self.config_manager.get_stats()
-    
-    # ========== Methods from CentralizedToolManager ==========
-    
+        """Get statistics about registered tools directly from the registry."""
+        tools = self.registry.list_tools()
+        stats: Dict[str, Any] = {
+            "total_tools": len(tools),
+            "applicable_tools": len(self.get_applicable_tools()),
+            "total_aliases": sum(len(t.aliases) for t in tools),
+            "tools_by_platform": {p: 0 for p in ALL_PLATFORMS},
+            "tools_by_source": {},
+            "required_tools": 0,
+            "optional_tools": 0,
+        }
+
+        for tool in tools:
+            for plat in tool.platforms:
+                if plat in stats["tools_by_platform"]:
+                    stats["tools_by_platform"][plat] += 1
+            stats["tools_by_source"][tool.source] = stats["tools_by_source"].get(tool.source, 0) + 1
+            if tool.required:
+                stats["required_tools"] += 1
+            else:
+                stats["optional_tools"] += 1
+
+        return stats
+
     def get_system_status(self) -> SystemStatus:
-        """Get comprehensive system status"""
+        """Get comprehensive system status."""
         validation = self.validate_tools()
-        
-        # Determine health status
-        if validation['required_missing']:
+
+        if validation["required_missing"]:
             health = SystemHealth.CRITICAL
-        elif validation['missing_tools']:
+        elif validation["missing_tools"]:
             health = SystemHealth.DEGRADED
         else:
             health = SystemHealth.HEALTHY
-        
-        # Generate recommendations
-        recommendations = []
-        if validation['required_missing']:
+
+        recommendations: List[str] = []
+        if validation["required_missing"]:
             recommendations.append(f"Install {len(validation['required_missing'])} required tools")
-        if len(validation['missing_tools']) > len(validation['required_missing']):
-            optional_missing = len(validation['missing_tools']) - len(validation['required_missing'])
+        if len(validation["missing_tools"]) > len(validation["required_missing"]):
+            optional_missing = len(validation["missing_tools"]) - len(validation["required_missing"])
             recommendations.append(f"Consider installing {optional_missing} optional tools")
-        
+
         return SystemStatus(
             health=health,
-            total_tools=validation['total_tools'],
-            available_tools=len(validation['available_tools']),
-            missing_tools=len(validation['missing_tools']),
-            required_missing=len(validation['required_missing']),
-            can_operate=validation['can_operate'],
-            recommendations=recommendations
+            total_tools=validation["total_tools"],
+            available_tools=len(validation["available_tools"]),
+            missing_tools=len(validation["missing_tools"]),
+            required_missing=len(validation["required_missing"]),
+            can_operate=validation["can_operate"],
+            recommendations=recommendations,
         )
-    
+
     def get_health_report(self) -> Dict[str, Any]:
-        """Get detailed health report"""
+        """Get detailed health report."""
         status = self.get_system_status()
         validation = self.validate_tools()
-        
-        report = {
-            'timestamp': self._get_timestamp(),
-            'system_health': status.health.value,
-            'can_operate': status.can_operate,
-            'summary': {
-                'total_tools': status.total_tools,
-                'available_tools': status.available_tools,
-                'missing_tools': status.missing_tools,
-                'required_missing': status.required_missing
+
+        return {
+            "timestamp": self._get_timestamp(),
+            "system_health": status.health.value,
+            "can_operate": status.can_operate,
+            "summary": {
+                "total_tools": status.total_tools,
+                "available_tools": status.available_tools,
+                "missing_tools": status.missing_tools,
+                "required_missing": status.required_missing,
             },
-            'tools': {
-                'available': validation['available_tools'],
-                'missing': validation['missing_tools'],
-                'required_missing': validation['required_missing']
+            "tools": {
+                "available": validation["available_tools"],
+                "missing": validation["missing_tools"],
+                "required_missing": validation["required_missing"],
             },
-            'recommendations': status.recommendations,
-            'backend_status': self.backend_manager.get_status(),
-            'queue_status': asdict(self.queue_manager.get_stats())
+            "recommendations": status.recommendations,
+            "backend_status": self.backend_manager.get_status(),
+            "queue_status": asdict(self.queue_manager.get_stats()),
         }
-        
-        return report
-    
+
     def _get_timestamp(self) -> str:
-        """Get current timestamp"""
-        from datetime import datetime
+        """Get current timestamp."""
         return datetime.now().isoformat()
-    
+
     def get_system_health(self, force_refresh: bool = False):
-        """Get system health with category status"""
+        """Get system health with category status."""
+        if force_refresh:
+            self.discover_tools(force_refresh=False)
         status = self.get_system_status()
         validation = self.validate_tools()
-        
-        # Create a health object with category status
+
         class HealthStatus:
-            def __init__(self, status, validation):
-                self.status = status.health.value
-                self.total_tools = status.total_tools
-                self.available_tools = status.available_tools
-                self.missing_tools = status.missing_tools
-                self.missing_critical_tools = status.required_missing
-                self.recommendations = status.recommendations
+            def __init__(self, status_obj: SystemStatus, validation_obj: Dict[str, Any]):
+                self.status = status_obj.health.value
+                self.total_tools = status_obj.total_tools
+                self.available_tools = status_obj.available_tools
+                self.missing_tools = status_obj.missing_tools
+                self.missing_critical_tools = status_obj.required_missing
+                self.recommendations = status_obj.recommendations
                 self.category_status = {
                     "tools": {
-                        "total_tools": validation['total_tools'],
-                        "available_tools": validation['available_tools'],
-                        "missing_tools": validation['missing_tools'],
-                        "can_operate": validation['can_operate']
+                        "total_tools": validation_obj["total_tools"],
+                        "available_tools": validation_obj["available_tools"],
+                        "missing_tools": validation_obj["missing_tools"],
+                        "can_operate": validation_obj["can_operate"],
                     }
                 }
-        
+
         return HealthStatus(status, validation)
-    
+
     def get_installation_recommendations(self) -> Dict[str, Dict[str, List[str]]]:
-        """Get installation recommendations by category"""
+        """Get installation recommendations by category."""
         missing_tools = self.get_missing_tools()
         required_tools = self.get_required_tools()
-        
+
         required_missing = [t for t in missing_tools if t in required_tools]
         optional_missing = [t for t in missing_tools if t not in required_tools]
-        
+
         return {
             "tools": {
                 "required": required_missing,
-                "optional": optional_missing
+                "optional": optional_missing,
             }
         }
-    
+
     # Lifecycle management
-    def cleanup(self):
-        """Cleanup resources"""
+    def cleanup(self) -> None:
+        """Cleanup resources."""
         try:
             self.queue_manager.shutdown()
             logger.info("Tool manager cleaned up")
-        except Exception as e:
-            logger.error(f"Error during cleanup: {e}")
-    
-    def shutdown(self, wait: bool = True):
-        """Shutdown the system"""
+        except Exception as exc:
+            logger.error("Error during cleanup: %s", exc)
+
+    def shutdown(self, wait: bool = True) -> None:
+        """Shutdown the system."""
+        del wait
         self.cleanup()
 
-# Convenience
+
 def get_tool_manager() -> ToolManager:
-    """Get a singleton tool manager instance"""
-    if not hasattr(get_tool_manager, '_instance'):
+    """Get a singleton tool manager instance."""
+    if not hasattr(get_tool_manager, "_instance"):
         get_tool_manager._instance = ToolManager()
     return get_tool_manager._instance
 
+
+def reset_tool_manager() -> None:
+    """Reset the singleton ToolManager instance (primarily for tests)."""
+    if hasattr(get_tool_manager, "_instance"):
+        delattr(get_tool_manager, "_instance")
+
+
 def execute_tool(tool_name: str, args: List[str], **kwargs) -> ExecutionResult:
-    """Execute a tool using the default tool manager"""
+    """Execute a tool using the default tool manager."""
     return get_tool_manager().execute(tool_name, args, **kwargs)
 
+
 def is_tool_available(tool_name: str) -> bool:
-    """Check if a tool is available"""
+    """Check if a tool is available."""
     return get_tool_manager().is_available(tool_name)

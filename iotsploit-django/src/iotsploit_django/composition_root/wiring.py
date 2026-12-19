@@ -8,13 +8,18 @@ instantiate adapters directly.
 
 from pathlib import Path
 from typing import Optional
+import logging
 
 from iotsploit_core.core.device_manager import DeviceDriverManager
 from iotsploit_core.core.exploit_manager import ExploitPluginManager
 from iotsploit_core.core.monitoring import MonitorService
+from iotsploit_core.core.tool_manager import ToolManager, get_tool_manager
+from iotsploit_core.core.tool_service import FIRMWARE_TOOL_DECLARATIONS
 from iotsploit_core.ports.resource_lease import ResourceLeasePort
 
 from iotsploit_django.composition_root import core_container, fuzzer_container
+
+logger = logging.getLogger(__name__)
 
 
 _exploit_mgr: Optional[ExploitPluginManager] = None
@@ -75,6 +80,47 @@ def ensure_stream_backend_configured() -> None:
     if not _stream_configured:
         core_container.configure_stream_backend()
         _stream_configured = True
+
+
+def sync_tool_manager(
+    tool_manager: Optional[ToolManager] = None,
+    *,
+    force_refresh: bool = False,
+) -> ToolManager:
+    """Sync the code-derived ToolManager from discovered plugins, drivers, and firmware programmers."""
+    manager = tool_manager or get_tool_manager()
+
+    plugin_reqs: dict[str, tuple[str, ...]] | None = None
+    driver_reqs: dict[str, tuple[str, ...]] | None = None
+
+    try:
+        exploit_mgr = get_exploit_plugin_manager()
+        plugin_reqs = {
+            name: tuple(entry.get("requirements", ()))
+            for name, entry in exploit_mgr.plugin_registry.items()
+        }
+    except Exception as exc:
+        logger.warning("Could not collect exploit plugin requirements for tool sync: %s", exc)
+
+    try:
+        device_mgr = get_device_driver_manager()
+        driver_reqs = {
+            name: tuple(reqs)
+            for name, reqs in device_mgr.driver_requirements.items()
+        }
+    except Exception as exc:
+        logger.warning("Could not collect device driver requirements for tool sync: %s", exc)
+
+    manager.set_sync_callback(lambda: sync_tool_manager(manager, force_refresh=False))
+    manager.sync_from_requirements(
+        plugin_requirements=plugin_reqs,
+        driver_requirements=driver_reqs,
+        firmware_tools=FIRMWARE_TOOL_DECLARATIONS,
+        probe=not force_refresh,
+    )
+    if force_refresh:
+        manager.discover_tools(force_refresh=True)
+    return manager
 
 
 # IoT fuzzer wiring passthroughs (stage-4).

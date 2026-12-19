@@ -3,11 +3,22 @@
 
 import json
 import logging
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Tuple
 
 from .tool_manager import get_tool_manager, ExecutionResult
 
 logger = logging.getLogger(__name__)
+
+# Declarative binary dependencies for built-in firmware programmers.
+# Used by ToolManager.sync_from_requirements() so firmware tools appear in
+# Tools Status without requiring FirmwareToolService to be instantiated first.
+FIRMWARE_TOOL_DECLARATIONS: Dict[str, Tuple[str, ...]] = {
+    "ESP32Programmer": ("binary:esptool",),
+    "STM32Programmer": ("binary:openocd",),
+    "DFUProgrammer": ("binary:dfu-util",),
+    "FPGAProgrammer": ("binary:openFPGALoader",),
+    "GreatFETProgrammer": ("binary:greatfet_firmware",),
+}
 
 class ToolService:
     """
@@ -22,36 +33,43 @@ class ToolService:
         self.logger = logging.getLogger("tool_service")
         self._registered_tools = set()
     
-    def register_tool(self, tool_name: str, min_version: str = None, 
-                     aliases: List[str] = None, required: bool = True) -> bool:
+    def register_tool(
+        self,
+        tool_name: str,
+        min_version: str = None,
+        aliases: List[str] = None,
+        required: bool = True,
+        *,
+        owner: Optional[str] = None,
+        source: str = "manual",
+    ) -> bool:
         """
-        Register a tool for use by the calling plugin.
-        
-        Args:
-            tool_name: Name of the tool (e.g., 'esptool', 'nmap')
-            min_version: Minimum required version (optional)
-            aliases: Alternative names for the tool (optional)
-            required: Whether this tool is required for plugin operation
-            
-        Returns:
-            bool: True if tool is available, False otherwise
+        Register a tool for use by the calling plugin or service.
+
+        ``required`` governs plugin-level logging severity (error vs warning)
+        and intentionally does not mark a feature binary as a system-wide
+        critical prerequisite.
         """
         self.logger.debug(f"Registering tool: {tool_name}")
-        
-        # Add tool to registry if not already present
-        if not self.tool_manager.registry.get_tool(tool_name):
+
+        # Register in memory (or attach owner if already present).
+        existing = self.tool_manager.registry.get_tool(tool_name)
+        if not existing or owner is not None:
             success = self.tool_manager.add_tool(
                 name=tool_name,
-                aliases=aliases or [],
-                min_version=min_version
+                aliases=aliases,
+                min_version=min_version,
+                owner=owner,
+                source=source,
+                required=False,
             )
-            
+
             if not success and required:
                 self.logger.error(f"Required tool '{tool_name}' is not available")
                 return False
             elif not success:
                 self.logger.warning(f"Optional tool '{tool_name}' is not available")
-        
+
         self._registered_tools.add(tool_name)
         return self.tool_manager.is_available(tool_name)
     
@@ -241,7 +259,9 @@ class ESP32Programmer(BaseProgrammer):
     
     def __init__(self, tool_service: 'ToolService'):
         super().__init__(tool_service)
-        self.tool_service.register_tool('esptool', required=False)
+        self.tool_service.register_tool(
+            'esptool', required=False, owner='ESP32Programmer', source='firmware'
+        )
     
     def flash_single(self, port: str, firmware_path: str, address: str = "0x10000",
                     chip: str = "esp32", baud: str = "460800") -> 'ExecutionResult':
@@ -343,7 +363,9 @@ class STM32Programmer(BaseProgrammer):
     
     def __init__(self, tool_service: 'ToolService'):
         super().__init__(tool_service)
-        self.tool_service.register_tool('openocd', required=False)
+        self.tool_service.register_tool(
+            'openocd', required=False, owner='STM32Programmer', source='firmware'
+        )
     
     def flash_firmware(self, firmware_path: str, interface: str = "stlink", 
                       target: str = "stm32f4x") -> 'ExecutionResult':
@@ -394,7 +416,9 @@ class DFUProgrammer(BaseProgrammer):
     
     def __init__(self, tool_service: 'ToolService'):
         super().__init__(tool_service)
-        self.tool_service.register_tool('dfu-util', required=False)
+        self.tool_service.register_tool(
+            'dfu-util', required=False, owner='DFUProgrammer', source='firmware'
+        )
     
     def flash_firmware(self, firmware_path: str, vid: str, pid: str, 
                       alt: Optional[str] = None) -> 'ExecutionResult':
@@ -425,7 +449,9 @@ class FPGAProgrammer(BaseProgrammer):
     
     def __init__(self, tool_service: 'ToolService'):
         super().__init__(tool_service)
-        self.tool_service.register_tool('openFPGALoader', required=False)
+        self.tool_service.register_tool(
+            'openFPGALoader', required=False, owner='FPGAProgrammer', source='firmware'
+        )
     
     def is_tool_available(self, tool_name: str = 'openFPGALoader') -> bool:
         """Check if openFPGALoader is available."""
@@ -489,7 +515,9 @@ class GreatFETProgrammer(BaseProgrammer):
     
     def __init__(self, tool_service: 'ToolService'):
         super().__init__(tool_service)
-        self.tool_service.register_tool('greatfet_firmware', required=False)
+        self.tool_service.register_tool(
+            'greatfet_firmware', required=False, owner='GreatFETProgrammer', source='firmware'
+        )
     
     def flash_firmware(self, firmware_path: str, target: str = "spi", 
                       serial: Optional[str] = None, board: Optional[str] = None) -> 'ExecutionResult':
@@ -907,13 +935,9 @@ class NetworkToolService(ToolService):
     
     def __init__(self):
         super().__init__()
-        # Pre-register common network tools
-        self.register_tool('nmap', '7.0', required=False)
-        self.register_tool('masscan', required=False)
-        self.register_tool('curl', required=False)
-        self.register_tool('wget', required=False)
-        self.register_tool('ping', required=False)
-        self.register_tool('hydra', required=False)
+        # Register only network tools actively used by NetworkToolService / exploits.
+        self.register_tool('nmap', '7.0', required=False, owner='NetworkToolService', source='plugin_requires')
+        self.register_tool('hydra', required=False, owner='NetworkToolService', source='plugin_requires')
     
     def port_scan(self, target: str, ports: str = "1-1000", 
                  scan_type: str = "syn") -> ExecutionResult:

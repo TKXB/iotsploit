@@ -50,7 +50,8 @@ class UbertoothDriver(BaseDeviceDriver):
                     name=tool,
                     aliases=[],
                     platforms=['linux', 'darwin'],  # Ubertooth 主要支持 Linux/macOS
-                    save_config=True
+                    owner='drv_ubertooth',
+                    source='driver_requires',
                 )
                 
                 if not self.tool_manager.is_available(tool):
