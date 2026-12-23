@@ -944,3 +944,86 @@ class ADB_Mgr:
         except Exception:
             logger.exception(f"Device: {device_serial} List Installed Test APPs Fail!")
             return None
+
+
+class SessionADB:
+    """Bind to an authorized USB transport without changing daemon privileges."""
+
+    commands = {"pwd", "uname -r", "uname -s", "date -u", "uptime", "getprop ro.build.version.release"}
+    root = "/sdcard/Download"
+    caps = {"files": True, "exec": True}
+
+    def __init__(self, serial):
+        if not isinstance(serial, str) or not serial:
+            raise ValueError
+        self.manager = ADB_Mgr.Instance()
+        self.serial = serial
+        self.transport = self._transport()
+        self.check()
+
+    def _transport(self):
+        matches = [d for d in self.manager.list_devices() if d.serial == self.serial]
+        if len(matches) != 1 or not matches[0].usb or not matches[0].transport_id:
+            raise ConnectionError
+        return matches[0].transport_id
+
+    def close(self):
+        # The ADB daemon is shared with other users of the rig.
+        self.transport = None
+
+    def check(self):
+        if self.transport != self._transport():
+            raise ConnectionError
+        self._shell("true")
+
+    def _run(self, *args, timeout=30):
+        return subprocess.run(
+            [self.manager._adb_path, "-s", self.serial, *args],
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+
+    def _shell(self, command, timeout=30, *, diagnostic=False):
+        result = self._run("shell", "-T", 'test "$(id -u)" = 2000 || exit 125; ' + command, timeout=timeout)
+        if result.returncode == 125 or result.stderr.startswith((b"adb:", b"error: device")):
+            raise ConnectionError
+        if not diagnostic and result.returncode:
+            if b"No such file" in result.stderr:
+                raise FileNotFoundError
+            raise PermissionError
+        return result
+
+    def _path(self, path):
+        # Shared storage has no POSIX symlinks. Only single safe filenames.
+        if path != "." and not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", path):
+            raise ValueError
+        return self.root + "/" + path
+
+    def list(self, path):
+        return self._shell(f"ls -1 {self._path(path)}").stdout.decode().splitlines()[:100]
+
+    def read(self, path, limit):
+        return self._shell(f"head -c {limit + 1} {self._path(path)}").stdout
+
+    def write(self, path, data, stage, existing):
+        self._path(path)
+        self.check()
+        # Only push to a randomly named sibling on the selected serial.
+        with tempfile.NamedTemporaryFile() as temp:
+            temp.write(data)
+            temp.flush()
+            if self._run("push", temp.name, self._path(stage)).returncode:
+                raise OSError
+
+    def commit(self, stage, path, existing):
+        self._shell(f"mv {'-f' if existing else '-n'} {self._path(stage)} {self._path(path)}")
+
+    def discard(self, stage):
+        self._shell(f"rm -f {self._path(stage)}")
+
+    def execute(self, cmd, timeout):
+        result = self._shell(cmd, timeout, diagnostic=True)
+        if len(result.stdout) + len(result.stderr) > 65536:
+            raise OverflowError
+        return result.stdout.decode(errors="replace"), result.stderr.decode(errors="replace"), result.returncode

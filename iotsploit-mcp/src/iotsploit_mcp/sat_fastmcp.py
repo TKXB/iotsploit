@@ -67,6 +67,8 @@ async def run_http_async(*, host: str = "127.0.0.1", port: int = 9900) -> None:
     mcp.settings.host = host
     mcp.settings.port = port
     if host not in ("127.0.0.1", "localhost", "::1"):
+        if len(os.getenv("IOTSPLOIT_REMOTE_TOKEN", "")) >= 32:
+            raise ValueError("Remote sessions require a loopback MCP listener")
         # Exposed beyond loopback; use firewall, TLS/reverse proxy, or re-add auth
         # before sharing the rig on a LAN or in production.
         mcp.settings.transport_security = None

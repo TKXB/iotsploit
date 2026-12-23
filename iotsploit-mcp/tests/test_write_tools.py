@@ -71,6 +71,7 @@ def call(client: FakeClient, tool: str, **kwargs) -> Any:
 
 def test_the_write_surface_is_exactly_these_eleven(monkeypatch):
     """Deletion is absent on purpose. It is the one that is not recoverable."""
+    monkeypatch.delenv("IOTSPLOIT_REMOTE_TOKEN", raising=False)
     assert set(tools(FakeClient())) == {
         "create_target",
         "edit_target",
@@ -562,3 +563,14 @@ def test_answer_plugin_input_returns_error_payload_on_backend_error_or_500(exc, 
 
     assert body["status"] == "error"
     assert body["error"]["code"] == expected_code
+
+
+def test_remote_tools_require_opt_in_and_hide_login_credentials(monkeypatch):
+    monkeypatch.setenv("IOTSPLOIT_REMOTE_TOKEN", "a" * 31)
+    assert not any(name.startswith("remote_") for name in tools(FakeClient()))
+    monkeypatch.setenv("IOTSPLOIT_REMOTE_TOKEN", "a" * 32)
+    registered = tools(FakeClient())
+    assert {name for name in registered if name.startswith("remote_")} == {
+        "remote_open", "remote_write", "remote_close", "remote_exec"
+    }
+    assert set(registered["remote_open"].inputSchema["properties"]) == {"ticket"}

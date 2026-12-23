@@ -91,7 +91,7 @@ requests (see "Mutating `/api/` requests are unauthenticated" in
 unauthenticated too, so loopback binding is currently the only control: keep
 both bound to loopback or otherwise protected.
 
-All other mutating or destructive tools remain prohibited until backend auth
+Beyond the opt-in local sessions below, other mutating or destructive tools remain prohibited until backend auth
 hardening and the two-key safety gate described in the implementation proposal
 are complete.
 
@@ -102,3 +102,66 @@ is one of a scan's comparable scope fields -- so an agent's complete snapshot
 replaces only its own previous snapshot of the same scope and can never make a
 tool's measurement disappear. Pass `is_complete=False` for a spot check; the
 facts are kept as history but do not define current state.
+
+## Local connection sessions (opt-in)
+
+Use a trusted single-user rig. Keep both servers on loopback with one Django
+process, no reverse proxy and no request-body logging. Existing MCP tools
+continue to use their existing access rules. The six session tools are off by
+default and absent in MCP read-only mode. Their dedicated Django endpoints
+require a shared secret in addition to the session ticket or ID.
+
+Generate a random secret once for the operator terminal and both server
+processes. Use the same environment for all three. Keep it out of the model
+configuration, chat and shell history.
+
+```sh
+export IOTSPLOIT_REMOTE_TOKEN="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+export IOTSPLOIT_DJANGO_API_BASE_URL=http://127.0.0.1:8888
+```
+
+Start the services in separate processes inheriting those variables. For local
+development from the repository root, use `poetry run python manage.py runserver
+127.0.0.1:8888 --noreload` and `poetry run iotsploit-mcp http --host 127.0.0.1
+--port 9900`. Restart both processes to rotate the secret.
+
+Use one of these commands in the operator terminal. Passwords and key
+passphrases use a hidden prompt. The terminal contacts Django directly.
+
+```sh
+poetry run python -m iotsploit_mcp.remote_login ssh HOST USER
+poetry run python -m iotsploit_mcp.remote_login ssh HOST USER --key KEY_FILE
+poetry run python -m iotsploit_mcp.remote_login adb USB_SERIAL
+```
+
+- SSH uses the existing login directory. It checks user known hosts, then
+  records previously unseen keys in the rig's `~/.config/iotsploit/known_hosts`.
+  Verify the first connection on a trusted network or preload the host key.
+  A changed key blocks login. The login probes SFTP and runs `pwd` to check
+  exec availability. No remote directory or service is installed.
+- Android requires an authorized USB transport with shell UID 2000. It uses
+  single filenames in the existing `/sdcard/Download` folder. A changed USB
+  transport or unexpected privilege invalidates the session.
+- Give the trusted local client the single-use ticket within 60 seconds.
+  Call `remote_open(ticket)` and use the returned `session_id` as `sid`.
+  Treat both as bearer secrets. A session closes after 15 idle minutes,
+  on backend restart or on `remote_close(sid)`.
+- `remote_list(sid, path=".")` returns up to 100 names.
+  `remote_read(sid, path)` returns UTF-8 text and `sha256`.
+  Use relative paths with letters, digits, underscores, dots and hyphens.
+  Hidden components, traversal and SSH symlinks are rejected.
+- `remote_write(sid, path, text, base_sha)` accepts up to 256 KiB of
+  non-executable .txt, .md, .csv, .json or .log data. Pass the digest from
+  the read to reject stale edits. Omitting it allows overwriting current
+  content. The service stages a sibling, checks the version again, renames
+  and verifies by reading back. SSH replacement requires POSIX rename support.
+  Avoid concurrent writers. The final check and rename are separate operations.
+  Re-read after an interrupted save before retrying.
+- `remote_exec(sid, cmd, timeout=30)` accepts the diagnostics listed by
+  `remote_open`. It returns stdout, stderr and the exit code. The timeout
+  is 1–30 seconds and output is limited to 64 KiB. A timeout invalidates
+  the session and does not guarantee remote termination.
+
+Run `poetry run python tools/testing/remote_session_e2e.py` on Linux with
+OpenSSH's SFTP server installed to test the MCP HTTP client, Django, a
+short-lived SSH test server and an ADB simulator. No physical target is used.
