@@ -126,9 +126,10 @@ def _act(remote, action, body):
     if action == "exec":
         cmd = body["cmd"]
         timeout = body.get("timeout", 30)
+        if not isinstance(cmd, str) or not cmd.strip():
+            raise ValueError
         if (
             not remote.caps.get("exec")
-            or cmd not in remote.commands
             or type(timeout) is not int
             or not 1 <= timeout <= 30
         ):
@@ -180,7 +181,6 @@ def _dispatch(action, body):
             return {
                 "session_id": sid,
                 "caps": remote.caps,
-                "commands": sorted(remote.commands) if remote.caps.get("exec") else [],
             }
         return _act(remote, action, body)
     except (ValueError, TypeError, KeyError, OverflowError, PermissionError, FileNotFoundError):

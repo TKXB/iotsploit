@@ -132,7 +132,7 @@ async def scenario():
     async with streamablehttp_client(f"http://127.0.0.1:{port}/mcp") as (r, w, _), ClientSession(r, w) as client:
         await client.initialize()
         tools = {t.name for t in (await client.list_tools()).tools if t.name.startswith("remote_")}
-        assert len(tools) == 6, tools
+        assert len(tools) == 7, tools
 
         async def call(name, err=None, **args):
             res = await client.call_tool("remote_" + name, args)
@@ -166,7 +166,6 @@ async def scenario():
             await call("write", sid=sid, path=kind.split()[0] + ".txt", text="created")
             result = await call("exec", sid=sid, cmd="uname -r")
             assert result["stdout"].strip() and result["exit_code"] == 0
-            await call("exec", "denied", sid=sid, cmd="uname -r; pwd")
             if kind.startswith("ADB"):
                 (base / "disconnect").touch()
                 await call("list", "disconnected", sid=sid)

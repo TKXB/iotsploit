@@ -31,7 +31,7 @@ def api(monkeypatch):
 
 
 def test_ticket_exchanged_once_and_idle_session_rejected(api, monkeypatch):
-    remote = Mock(caps={"files": True}, commands={"pwd"})
+    remote = Mock(caps={"files": True})
     monkeypatch.setattr("iotsploit_django.tools.ssh_mgr.SessionSSH", lambda: remote)
     monkeypatch.setattr(views.threading, "Timer", Mock())
     ticket = api("login", transport="ssh")["ticket"]
@@ -74,8 +74,19 @@ def test_write_rechecks_version_after_staging(api):
     remote.discard.assert_called_once()
 
 
+def test_exec_allows_arbitrary_commands_and_rejects_empty(api):
+    remote = Mock(caps={"exec": True})
+    remote.execute.return_value = ("eth0: 10.8.0.3\n", "", 0)
+    views._sessions["sid"] = views.Session(remote, pending=False)
+    assert api("exec", sid="sid", cmd="   ")["error"] == "invalid_input"
+    res = api("exec", sid="sid", cmd="ifconfig")
+    assert res["status"] == "ok"
+    assert res["stdout"] == "eth0: 10.8.0.3\n"
+    remote.execute.assert_called_once_with("ifconfig", 30)
+
+
 def test_diagnostic_timeout_invalidates_connection(api):
-    remote = Mock(commands={"pwd"})
+    remote = Mock(caps={"exec": True})
     remote.execute.side_effect = subprocess.TimeoutExpired("pwd", 1)
     views._sessions["sid"] = views.Session(remote, pending=False)
     assert api("exec", sid="sid", cmd="pwd", timeout=31)["error"] == "denied"

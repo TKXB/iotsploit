@@ -949,7 +949,6 @@ class ADB_Mgr:
 class SessionADB:
     """Bind to an authorized USB transport without changing daemon privileges."""
 
-    commands = {"pwd", "uname -r", "uname -s", "date -u", "uptime", "getprop ro.build.version.release"}
     root = "/sdcard/Download"
     caps = {"files": True, "exec": True}
 

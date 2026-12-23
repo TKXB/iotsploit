@@ -120,8 +120,10 @@ local development from the repository root, use `poetry run python manage.py
 runserver 127.0.0.1:8888 --noreload` and `poetry run iotsploit-mcp http --host
 127.0.0.1 --port 9900`.
 
-Use one of these commands in the operator terminal. Passwords and key
-passphrases use a hidden prompt. The terminal contacts Django directly.
+Use one of these commands in the operator terminal, or call the `remote_login`
+MCP tool directly (prefer `key_path` for SSH keys on the rig so passwords stay
+out of chat history). Passwords and key passphrases in the terminal use a hidden
+prompt and contact Django directly.
 
 ```sh
 poetry run python -m iotsploit_mcp.remote_login ssh HOST USER
@@ -152,10 +154,10 @@ poetry run python -m iotsploit_mcp.remote_login adb USB_SERIAL
   and verifies by reading back. SSH replacement requires POSIX rename support.
   Avoid concurrent writers. The final check and rename are separate operations.
   Re-read after an interrupted save before retrying.
-- `remote_exec(sid, cmd, timeout=30)` accepts the diagnostics listed by
-  `remote_open`. It returns stdout, stderr and the exit code. The timeout
-  is 1–30 seconds and output is limited to 64 KiB. A timeout invalidates
-  the session and does not guarantee remote termination.
+- `remote_exec(sid, cmd, timeout=30)` runs a shell command on the connected
+  target and returns stdout, stderr and the exit code. The timeout is 1–30
+  seconds and output is limited to 64 KiB. A timeout invalidates the session
+  and does not guarantee remote termination.
 
 Run `poetry run python tools/testing/remote_session_e2e.py` on Linux with
 OpenSSH's SFTP server installed to test the MCP HTTP client, Django, a

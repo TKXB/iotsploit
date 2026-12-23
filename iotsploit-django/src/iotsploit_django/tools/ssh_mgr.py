@@ -120,8 +120,6 @@ _instance = SSH_Mgr()
 class SessionSSH:
     """One local operator login. Legacy SSH_Mgr policy is never used here."""
 
-    commands = {"pwd", "uname -r", "uname -s", "date -u", "uptime"}
-
     def __init__(self, host, user, port=22, password=None, key=None, passphrase=None):
         if not host or not user or bool(password) == bool(key) or not 1 <= port <= 65535:
             raise ValueError("Invalid login")

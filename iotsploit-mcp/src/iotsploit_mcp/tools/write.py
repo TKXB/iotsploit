@@ -19,6 +19,7 @@ finding is durable without being able to pass for a plugin's measurement.
 
 import json
 import os
+from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import quote
 
@@ -447,6 +448,58 @@ def register_write_tools(
         return _call("record_observations", run)
 
     @mcp.tool()
+    def remote_login(
+        transport: str,
+        host: Optional[str] = None,
+        user: Optional[str] = None,
+        port: int = 22,
+        password: Optional[str] = None,
+        key_path: Optional[str] = None,
+        passphrase: Optional[str] = None,
+        serial: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Log in to an SSH or ADB target and open a session directly.
+
+        For SSH: pass host, user, optional port (default 22), and either key_path
+        (a private key file on the rig, preferred) or password.
+        For ADB: pass serial (authorized USB device serial).
+        Returns {session_id, caps} on success.
+        """
+
+        def run() -> dict[str, Any]:
+            http = client()
+            payload: dict[str, Any] = {"transport": transport}
+            if transport == "ssh":
+                if not host or not user:
+                    return {"status": "error", "error": "invalid_input"}
+                payload["host"] = host
+                payload["user"] = user
+                payload["port"] = port
+                if key_path:
+                    try:
+                        payload["key"] = Path(key_path).expanduser().read_text(encoding="utf-8")
+                    except OSError:
+                        return {"status": "error", "error": "missing"}
+                    payload["passphrase"] = passphrase or None
+                elif password is not None:
+                    payload["password"] = password
+                else:
+                    return {"status": "error", "error": "invalid_input"}
+            elif transport == "adb":
+                if not serial:
+                    return {"status": "error", "error": "invalid_input"}
+                payload["serial"] = serial
+            else:
+                return {"status": "error", "error": "invalid_input"}
+
+            login_result = http.remote("login", **payload)
+            if "ticket" not in login_result:
+                return login_result
+            return http.remote("open", ticket=login_result["ticket"])
+
+        return _call("remote_login", run)
+
+    @mcp.tool()
     def remote_open(ticket: str) -> dict[str, Any]:
         """Exchange a single-use ticket from the rig for a session. Never send SSH credentials here."""
         return _call("remote_open", lambda: client().remote("open", ticket=ticket))
@@ -463,5 +516,5 @@ def register_write_tools(
 
     @mcp.tool()
     def remote_exec(sid: str, cmd: str, timeout: int = 30) -> dict[str, Any]:
-        """Run one diagnostic from remote_open's commands list. Timeout is 1–30 seconds."""
+        """Run a shell command on the connected target. Timeout is 1–30 seconds."""
         return _call("remote_exec", lambda: client().remote("exec", sid=sid, cmd=cmd, timeout=timeout))

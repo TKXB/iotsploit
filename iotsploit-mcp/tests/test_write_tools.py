@@ -83,6 +83,7 @@ def test_the_write_surface_is_exactly_these_eleven():
         "execute_device_command",
         "set_driver_enabled",
         "record_observations",
+        "remote_login",
         "remote_open",
         "remote_close",
         "remote_write",
@@ -571,6 +572,48 @@ def test_answer_plugin_input_returns_error_payload_on_backend_error_or_500(exc, 
 def test_remote_tools_hide_login_credentials():
     registered = tools(FakeClient())
     assert {name for name in registered if name.startswith("remote_")} == {
-        "remote_open", "remote_write", "remote_close", "remote_exec"
+        "remote_login", "remote_open", "remote_write", "remote_close", "remote_exec"
     }
     assert set(registered["remote_open"].inputSchema["properties"]) == {"ticket"}
+
+
+def test_remote_login_opens_ssh_and_adb_sessions(tmp_path):
+    class RemoteClient(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.remote_calls: list[tuple[str, dict[str, Any]]] = []
+
+        def remote(self, action: str, **payload: Any) -> dict[str, Any]:
+            self.remote_calls.append((action, payload))
+            if action == "login":
+                return {"status": "ok", "ticket": "tkt-1"}
+            return {"status": "ok", "session_id": "sid-1", "caps": {"files": True, "exec": True}, "commands": ["pwd"]}
+
+    key_file = tmp_path / "id_test"
+    key_file.write_text("PRIVATE-KEY-DATA", encoding="utf-8")
+
+    ssh_client = RemoteClient()
+    res = _payload(
+        call(
+            ssh_client,
+            "remote_login",
+            transport="ssh",
+            host="10.8.0.3",
+            user="tkxb",
+            port=2222,
+            key_path=str(key_file),
+        )
+    )
+    assert res["session_id"] == "sid-1"
+    assert ssh_client.remote_calls == [
+        ("login", {"transport": "ssh", "host": "10.8.0.3", "user": "tkxb", "port": 2222, "key": "PRIVATE-KEY-DATA", "passphrase": None}),
+        ("open", {"ticket": "tkt-1"}),
+    ]
+
+    adb_client = RemoteClient()
+    res = _payload(call(adb_client, "remote_login", transport="adb", serial="USB01"))
+    assert res["session_id"] == "sid-1"
+    assert adb_client.remote_calls == [
+        ("login", {"transport": "adb", "serial": "USB01"}),
+        ("open", {"ticket": "tkt-1"}),
+    ]
