@@ -32,7 +32,6 @@ if __name__ != "__main__":
 
 os.environ.update(
     IOTSPLOIT_MCP_READONLY="0",
-    IOTSPLOIT_REMOTE_TOKEN=secrets.token_hex(32),
     DJANGO_SETTINGS_MODULE="iotsploit_django.settings.dev",
 )
 wsgi = get_wsgi_application()

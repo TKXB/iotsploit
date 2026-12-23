@@ -446,24 +446,22 @@ def register_write_tools(
 
         return _call("record_observations", run)
 
-    if len(os.getenv("IOTSPLOIT_REMOTE_TOKEN", "")) >= 32:
+    @mcp.tool()
+    def remote_open(ticket: str) -> dict[str, Any]:
+        """Exchange a single-use ticket from the rig for a session. Never send SSH credentials here."""
+        return _call("remote_open", lambda: client().remote("open", ticket=ticket))
 
-        @mcp.tool()
-        def remote_open(ticket: str) -> dict[str, Any]:
-            """Exchange a single-use ticket from the rig for a session. Never send SSH credentials here."""
-            return _call("remote_open", lambda: client().remote("open", ticket=ticket))
+    @mcp.tool()
+    def remote_close(sid: str) -> dict[str, Any]:
+        """Close one connection session."""
+        return _call("remote_close", lambda: client().remote("close", sid=sid))
 
-        @mcp.tool()
-        def remote_close(sid: str) -> dict[str, Any]:
-            """Close one connection session."""
-            return _call("remote_close", lambda: client().remote("close", sid=sid))
+    @mcp.tool()
+    def remote_write(sid: str, path: str, text: str, base_sha: Optional[str] = None) -> dict[str, Any]:
+        """Save UTF-8 data (.txt, .json, .md, .csv, .log). Pass the read sha256 to detect changes."""
+        return _call("remote_write", lambda: client().remote("write", sid=sid, path=path, text=text, base_sha=base_sha))
 
-        @mcp.tool()
-        def remote_write(sid: str, path: str, text: str, base_sha: Optional[str] = None) -> dict[str, Any]:
-            """Save UTF-8 data (.txt, .json, .md, .csv, .log). Pass the read sha256 to detect changes."""
-            return _call("remote_write", lambda: client().remote("write", sid=sid, path=path, text=text, base_sha=base_sha))
-
-        @mcp.tool()
-        def remote_exec(sid: str, cmd: str, timeout: int = 30) -> dict[str, Any]:
-            """Run one diagnostic from remote_open's commands list. Timeout is 1–30 seconds."""
-            return _call("remote_exec", lambda: client().remote("exec", sid=sid, cmd=cmd, timeout=timeout))
+    @mcp.tool()
+    def remote_exec(sid: str, cmd: str, timeout: int = 30) -> dict[str, Any]:
+        """Run one diagnostic from remote_open's commands list. Timeout is 1–30 seconds."""
+        return _call("remote_exec", lambda: client().remote("exec", sid=sid, cmd=cmd, timeout=timeout))

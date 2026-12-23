@@ -204,15 +204,11 @@ class DjangoHttpClient:
             or url.fragment
         ):
             raise ValueError("Remote sessions require a literal loopback Django URL")
-        token = os.environ["IOTSPLOIT_REMOTE_TOKEN"]
-        if len(token) < 32:
-            raise ValueError("Remote sessions disabled")
         with requests.Session() as session:
             session.trust_env = False
             response = session.post(
                 self.url(f"/api/remote/{action}/"),
                 json=payload,
-                headers={"Authorization": "Bearer " + token},
                 allow_redirects=False,
                 timeout=(3, 60),
             )

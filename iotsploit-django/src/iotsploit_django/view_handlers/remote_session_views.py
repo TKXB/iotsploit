@@ -1,10 +1,8 @@
 """Loopback-only connection sessions. A single Django worker owns live handles."""
 
 import hashlib
-import hmac
 import json
 import logging
-import os
 import re
 import secrets
 import subprocess
@@ -206,15 +204,12 @@ def _dispatch(action, body):
 @csrf_exempt
 @sensitive_variables()
 def remote_session(request, action):
-    secret = os.environ.get("IOTSPLOIT_REMOTE_TOKEN", "")
     if (
-        len(secret) < 32
-        or request.method != "POST"
+        request.method != "POST"
         or request.content_type != "application/json"
         or request.META.get("REMOTE_ADDR") not in {"127.0.0.1", "::1"}
         or request.headers.get("Origin")
         or request.headers.get("X-Forwarded-For")
-        or not hmac.compare_digest(request.headers.get("Authorization", "").encode(), ("Bearer " + secret).encode())
     ):
         return JsonResponse({"error": "forbidden"}, status=403)
     try:

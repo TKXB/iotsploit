@@ -103,27 +103,22 @@ replaces only its own previous snapshot of the same scope and can never make a
 tool's measurement disappear. Pass `is_complete=False` for a spot check; the
 facts are kept as history but do not define current state.
 
-## Local connection sessions (opt-in)
+## Local connection sessions
 
 Use a trusted single-user rig. Keep both servers on loopback with one Django
 process, no reverse proxy and no request-body logging. Existing MCP tools
-continue to use their existing access rules. The six session tools are off by
-default and absent in MCP read-only mode. Their dedicated Django endpoints
-require a shared secret in addition to the session ticket or ID.
-
-Generate a random secret once for the operator terminal and both server
-processes. Use the same environment for all three. Keep it out of the model
-configuration, chat and shell history.
+continue to use their existing access rules. The six session tools are available
+whenever MCP read-only mode is off (`IOTSPLOIT_MCP_READONLY=0`), and their
+dedicated Django endpoints only accept loopback requests.
 
 ```sh
-export IOTSPLOIT_REMOTE_TOKEN="$(python -c 'import secrets; print(secrets.token_hex(32))')"
 export IOTSPLOIT_DJANGO_API_BASE_URL=http://127.0.0.1:8888
 ```
 
-Start the services in separate processes inheriting those variables. For local
-development from the repository root, use `poetry run python manage.py runserver
-127.0.0.1:8888 --noreload` and `poetry run iotsploit-mcp http --host 127.0.0.1
---port 9900`. Restart both processes to rotate the secret.
+Start the services in separate processes (or via `poetry run iotsploit`). For
+local development from the repository root, use `poetry run python manage.py
+runserver 127.0.0.1:8888 --noreload` and `poetry run iotsploit-mcp http --host
+127.0.0.1 --port 9900`.
 
 Use one of these commands in the operator terminal. Passwords and key
 passphrases use a hidden prompt. The terminal contacts Django directly.

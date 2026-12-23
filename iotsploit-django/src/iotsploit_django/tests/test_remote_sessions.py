@@ -21,9 +21,8 @@ pytestmark = pytest.mark.contract
 
 @pytest.fixture
 def api(monkeypatch):
-    monkeypatch.setenv("IOTSPLOIT_REMOTE_TOKEN", "a" * 32)
     monkeypatch.setattr(views, "_sessions", {})
-    client = Client(HTTP_AUTHORIZATION="Bearer " + "a" * 32)
+    client = Client()
 
     def send(action, **body):
         return client.post(f"/api/remote/{action}/", body, content_type="application/json").json()
@@ -51,13 +50,11 @@ def test_ticket_exchanged_once_and_idle_session_rejected(api, monkeypatch):
     [
         {"REMOTE_ADDR": "192.0.2.1"},
         {"HTTP_ORIGIN": "https://example.org"},
-        {"HTTP_AUTHORIZATION": "Bearer incorrect"},
         {"HTTP_X_FORWARDED_FOR": "192.0.2.2"},
     ],
 )
 def test_local_auth_required(api, headers):
-    options = {"HTTP_AUTHORIZATION": "Bearer " + "a" * 32, **headers}
-    assert Client().post("/api/remote/open/", {}, content_type="application/json", **options).status_code == 403
+    assert Client().post("/api/remote/open/", {}, content_type="application/json", **headers).status_code == 403
 
 
 @pytest.mark.parametrize("path", ["../x", "/x", "a//b", ".ssh/key", "x;pwd", "", None])

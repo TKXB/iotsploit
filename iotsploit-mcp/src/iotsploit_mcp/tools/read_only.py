@@ -1,4 +1,3 @@
-import os
 import asyncio
 import time
 from typing import Any, Awaitable, Callable
@@ -432,7 +431,7 @@ def register_read_only_tools(
         params = {"category": category} if category else None
         return _call("list_files", lambda: client().get("/api/list_files/", params=params))
 
-    if not read_only and len(os.getenv("IOTSPLOIT_REMOTE_TOKEN", "")) >= 32:
+    if not read_only:
 
         @mcp.tool()
         def remote_list(sid: str, path: str = ".") -> dict[str, Any]:

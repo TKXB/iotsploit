@@ -69,9 +69,8 @@ def call(client: FakeClient, tool: str, **kwargs) -> Any:
     return asyncio.run(mcp.call_tool(tool, kwargs))
 
 
-def test_the_write_surface_is_exactly_these_eleven(monkeypatch):
+def test_the_write_surface_is_exactly_these_eleven():
     """Deletion is absent on purpose. It is the one that is not recoverable."""
-    monkeypatch.delenv("IOTSPLOIT_REMOTE_TOKEN", raising=False)
     assert set(tools(FakeClient())) == {
         "create_target",
         "edit_target",
@@ -84,6 +83,10 @@ def test_the_write_surface_is_exactly_these_eleven(monkeypatch):
         "execute_device_command",
         "set_driver_enabled",
         "record_observations",
+        "remote_open",
+        "remote_close",
+        "remote_write",
+        "remote_exec",
     }
 
 
@@ -565,10 +568,7 @@ def test_answer_plugin_input_returns_error_payload_on_backend_error_or_500(exc, 
     assert body["error"]["code"] == expected_code
 
 
-def test_remote_tools_require_opt_in_and_hide_login_credentials(monkeypatch):
-    monkeypatch.setenv("IOTSPLOIT_REMOTE_TOKEN", "a" * 31)
-    assert not any(name.startswith("remote_") for name in tools(FakeClient()))
-    monkeypatch.setenv("IOTSPLOIT_REMOTE_TOKEN", "a" * 32)
+def test_remote_tools_hide_login_credentials():
     registered = tools(FakeClient())
     assert {name for name in registered if name.startswith("remote_")} == {
         "remote_open", "remote_write", "remote_close", "remote_exec"
