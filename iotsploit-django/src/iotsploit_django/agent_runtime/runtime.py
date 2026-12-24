@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import socket
@@ -19,6 +20,86 @@ from .mcp_policy import mcp_url
 from .providers import api_turn, list_mcp_tool_names, run_quick_action
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_IDLE_TIMEOUT_S = 300.0
+IDLE_TIMEOUT_ENV_VAR = "IOTSPLOIT_ASSISTANT_IDLE_TIMEOUT_S"
+
+
+def idle_timeout_seconds():
+    """Return sliding turn-inactivity timeout in seconds, or None when disabled."""
+    raw = os.getenv(IDLE_TIMEOUT_ENV_VAR)
+    if raw is None or not raw.strip():
+        return DEFAULT_IDLE_TIMEOUT_S
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        logger.warning(
+            "Invalid %s=%r; falling back to default %.0fs",
+            IDLE_TIMEOUT_ENV_VAR,
+            raw,
+            DEFAULT_IDLE_TIMEOUT_S,
+        )
+        return DEFAULT_IDLE_TIMEOUT_S
+    if math.isnan(value) or math.isinf(value):
+        logger.warning(
+            "Non-finite %s=%r; falling back to default %.0fs",
+            IDLE_TIMEOUT_ENV_VAR,
+            raw,
+            DEFAULT_IDLE_TIMEOUT_S,
+        )
+        return DEFAULT_IDLE_TIMEOUT_S
+    return value if value > 0 else None
+
+
+def _format_idle_duration(seconds):
+    if seconds >= 60 and seconds % 60 == 0:
+        minutes = int(seconds // 60)
+        return "1 minute" if minutes == 1 else f"{minutes} minutes"
+    if seconds == int(seconds):
+        secs = int(seconds)
+        return "1 second" if secs == 1 else f"{secs} seconds"
+    return f"{seconds:g} seconds"
+
+
+class _TurnIdleTimeoutError(asyncio.TimeoutError):
+    """Raised when a turn produces no activity for the configured idle window."""
+
+    def __init__(self, timeout_s):
+        super().__init__(f"Turn timed out after {_format_idle_duration(timeout_s)} without activity.")
+        self.timeout_s = timeout_s
+
+
+async def _run_with_idle_timeout(coro, *, idle_timeout_s, get_last_activity):
+    if idle_timeout_s is None or idle_timeout_s <= 0:
+        return await coro
+    loop = asyncio.get_running_loop()
+    exec_task = asyncio.create_task(coro)
+
+    async def _watch():
+        while True:
+            remaining = idle_timeout_s - (loop.time() - get_last_activity())
+            if remaining <= 0:
+                return
+            await asyncio.sleep(remaining)
+
+    watch_task = asyncio.create_task(_watch())
+    try:
+        done, _ = await asyncio.wait(
+            {exec_task, watch_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if exec_task in done:
+            return exec_task.result()
+        exec_task.cancel()
+        await asyncio.gather(exec_task, return_exceptions=True)
+        raise _TurnIdleTimeoutError(idle_timeout_s)
+    except asyncio.CancelledError:
+        exec_task.cancel()
+        await asyncio.gather(exec_task, return_exceptions=True)
+        raise
+    finally:
+        watch_task.cancel()
+        await asyncio.gather(watch_task, return_exceptions=True)
 
 QUICK_ACTIONS = (
     {
@@ -254,11 +335,21 @@ class AssistantRuntime:
 
     async def _run(self, session, turn_id, prompt, action):
         session_id = str(session.id)
+        loop = asyncio.get_running_loop()
+        run_task = asyncio.current_task()
+        last_activity = loop.time()
+
+        def touch():
+            nonlocal last_activity
+            last_activity = loop.time()
 
         async def emit(kind, payload):
+            touch()
             if kind in {"turn.done", "turn.cancelled", "turn.error"}:
-                self.release(session_id, asyncio.current_task())
+                self.release(session_id, run_task)
             await self.emit(session_id, turn_id, kind, payload)
+
+        emit.touch = touch
 
         async def execute():
             await emit("turn.started", {})
@@ -283,7 +374,11 @@ class AssistantRuntime:
                 session.history = []
 
         try:
-            await asyncio.wait_for(execute(), 300)
+            await _run_with_idle_timeout(
+                execute(),
+                idle_timeout_s=idle_timeout_seconds(),
+                get_last_activity=lambda: last_activity,
+            )
             await store.save_context(session)
             await emit("turn.done", {})
         except asyncio.CancelledError:
@@ -307,9 +402,20 @@ class AssistantRuntime:
                 )
                 code = PLUGIN_FAILED if action else AGENT_PROTOCOL_ERROR
                 message = str(exc)
+            elif isinstance(exc, _TurnIdleTimeoutError):
+                logger.exception(
+                    "Assistant turn timed out due to inactivity after %.2fs (session=%s turn=%s)",
+                    exc.timeout_s,
+                    session_id,
+                    turn_id,
+                )
+                code = BACKEND_TIMEOUT
+                message = f"Turn timed out after {_format_idle_duration(exc.timeout_s)} without activity."
             elif isinstance(exc, asyncio.TimeoutError):
                 logger.exception("Assistant turn timed out (session=%s turn=%s)", session_id, turn_id)
-                code, message = BACKEND_TIMEOUT, "Turn timed out after 5 minutes."
+                code = BACKEND_TIMEOUT
+                detail = str(exc).strip()
+                message = f"Turn timed out: {detail}" if detail else "Turn timed out."
             elif action:
                 logger.exception(
                     "Assistant quick action failed (session=%s turn=%s action=%s)",
@@ -335,7 +441,7 @@ class AssistantRuntime:
                 )
             await emit("turn.error", {"code": code, "message": message})
         finally:
-            self.release(session_id, asyncio.current_task())
+            self.release(session_id, run_task)
 
     def release(self, session_id, task):
         if self.active.get(str(session_id)) is task:

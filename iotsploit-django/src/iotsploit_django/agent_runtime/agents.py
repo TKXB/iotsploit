@@ -351,7 +351,17 @@ def _validate_init_event(engine, event):
         raise AssistantError(BACKEND_UNREACHABLE, MCP_OFFLINE_ERROR)
 
 
-async def cli_turn(session, prompt, emit):
+def _activity_hook(emit, on_activity=None):
+    if on_activity is not None:
+        return on_activity
+    try:
+        return vars(emit).get("touch")
+    except TypeError:
+        return None
+
+
+async def cli_turn(session, prompt, emit, *, on_activity=None):
+    touch = _activity_hook(emit, on_activity)
     root = Path(
         os.getenv("IOTSPLOIT_ASSISTANT_STATE_DIR", str(Path.home() / ".local" / "state" / "iotsploit" / "assistant"))
     )
@@ -373,13 +383,15 @@ async def cli_turn(session, prompt, emit):
     async def drain():
         tail = b""
         while chunk := await process.stderr.read(4096):
+            if touch:
+                touch()
             tail = (tail + chunk)[-8192:]
         return tail.decode(errors="replace")
 
     stderr = asyncio.create_task(drain())
     try:
         if session.engine == "codex":
-            await codex_turn(process, session, prompt, emit)
+            await codex_turn(process, session, prompt, emit, on_activity=touch)
         else:
             qoder = session.engine == "qoderclicn"
             classify_error = classify_qoder_error if qoder else classify_agent_error
@@ -418,6 +430,8 @@ async def cli_turn(session, prompt, emit):
                     )
 
             async for line in process.stdout:
+                if touch:
+                    touch()
                 event = _decode_qoder_event(line) if qoder else _decode_cli_event(session.engine, line)
                 native = event.get("session_id") or event.get("sessionID")
                 if native:
@@ -516,7 +530,8 @@ async def cli_turn(session, prompt, emit):
         await stderr
 
 
-async def codex_turn(process, session, prompt, emit):
+async def codex_turn(process, session, prompt, emit, *, on_activity=None):
+    touch = _activity_hook(emit, on_activity)
     sequence = 0
     completed_status = None
     pending_tools = {}
@@ -574,6 +589,8 @@ async def codex_turn(process, session, prompt, emit):
         request_id = sequence
         await send({"id": request_id, "method": method, "params": params})
         while line := await process.stdout.readline():
+            if touch:
+                touch()
             event = _decode_cli_event("codex", line)
             if event.get("id") == request_id and "method" not in event:
                 if "error" in event:
@@ -606,6 +623,8 @@ async def codex_turn(process, session, prompt, emit):
     )
     try:
         while completed_status is None and (line := await process.stdout.readline()):
+            if touch:
+                touch()
             event = _decode_cli_event("codex", line)
             await notification(event)
     except asyncio.CancelledError:
