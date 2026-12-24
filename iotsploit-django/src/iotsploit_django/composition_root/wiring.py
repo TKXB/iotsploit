@@ -14,7 +14,10 @@ from iotsploit_core.core.device_manager import DeviceDriverManager
 from iotsploit_core.core.exploit_manager import ExploitPluginManager
 from iotsploit_core.core.monitoring import MonitorService
 from iotsploit_core.core.tool_manager import ToolManager, get_tool_manager
-from iotsploit_core.core.tool_service import FIRMWARE_TOOL_DECLARATIONS
+from iotsploit_core.core.tool_service import (
+    FIRMWARE_TOOL_DECLARATIONS,
+    FIRMWARE_TOOL_METADATA,
+)
 from iotsploit_core.ports.resource_lease import ResourceLeasePort
 
 from iotsploit_django.composition_root import core_container, fuzzer_container
@@ -91,14 +94,21 @@ def sync_tool_manager(
     manager = tool_manager or get_tool_manager()
 
     plugin_reqs: dict[str, tuple[str, ...]] | None = None
+    plugin_meta: dict[str, dict] | None = None
     driver_reqs: dict[str, tuple[str, ...]] | None = None
+    driver_meta: dict[str, dict] | None = None
 
     try:
         exploit_mgr = get_exploit_plugin_manager()
-        plugin_reqs = {
-            name: tuple(entry.get("requirements", ()))
-            for name, entry in exploit_mgr.plugin_registry.items()
-        }
+        plugin_reqs = {}
+        plugin_meta = {}
+        fallback_plugin_meta = getattr(exploit_mgr, "plugin_tool_metadata", {}) or {}
+        for name, entry in exploit_mgr.plugin_registry.items():
+            plugin_reqs[name] = tuple(entry.get("requirements", ()))
+            if "tool_metadata" in entry:
+                plugin_meta[name] = entry["tool_metadata"]
+            elif name in fallback_plugin_meta:
+                plugin_meta[name] = fallback_plugin_meta[name]
     except Exception as exc:
         logger.warning("Could not collect exploit plugin requirements for tool sync: %s", exc)
 
@@ -108,6 +118,13 @@ def sync_tool_manager(
             name: tuple(reqs)
             for name, reqs in device_mgr.driver_requirements.items()
         }
+        raw_driver_meta = getattr(device_mgr, "driver_tool_metadata", None)
+        if isinstance(raw_driver_meta, dict):
+            driver_meta = {
+                name: raw_driver_meta[name]
+                for name in driver_reqs
+                if name in raw_driver_meta
+            }
     except Exception as exc:
         logger.warning("Could not collect device driver requirements for tool sync: %s", exc)
 
@@ -116,6 +133,9 @@ def sync_tool_manager(
         plugin_requirements=plugin_reqs,
         driver_requirements=driver_reqs,
         firmware_tools=FIRMWARE_TOOL_DECLARATIONS,
+        plugin_metadata=plugin_meta,
+        driver_metadata=driver_meta,
+        firmware_metadata=FIRMWARE_TOOL_METADATA,
         probe=not force_refresh,
     )
     if force_refresh:

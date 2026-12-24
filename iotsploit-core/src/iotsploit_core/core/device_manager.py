@@ -9,10 +9,11 @@ import os
 import threading
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from iotsploit_core.core.base_plugin import BaseDeviceDriver
 from iotsploit_core.core.device_spec import DeviceState
+from iotsploit_core.core.tool_manager import extract_owner_tool_metadata
 from iotsploit_core.domain.device import Device
 from iotsploit_core.ports.debug_access import DebugAccess
 from iotsploit_core.ports.driver_state_repo import DriverStateRepository
@@ -62,6 +63,7 @@ class DeviceDriverManager:
             self.filesystem_drivers: set[str] = set()
             self.entry_point_drivers: set[str] = set()
             self.driver_requirements: dict[str, tuple[str, ...]] = {}
+            self.driver_tool_metadata: dict[str, dict[str, dict[str, Any]]] = {}
             self.driver_load_failures: dict[str, Availability] = {}
             self.device_states = {}  # Store device states, format: 'driver_name::device_id': DeviceState
             self._connection_locks = {}  # Device operation locks, format: 'driver_name::device_id': Lock
@@ -106,6 +108,7 @@ class DeviceDriverManager:
             self.plugins.pop(driver_name, None)
             self.drivers.pop(driver_name, None)
             self.driver_requirements.pop(driver_name, None)
+            self.driver_tool_metadata.pop(driver_name, None)
             self.driver_load_failures.pop(driver_name, None)
         self.filesystem_drivers.clear()
 
@@ -234,6 +237,7 @@ class DeviceDriverManager:
             self.plugins.pop(driver_name, None)
             self.drivers.pop(driver_name, None)
             self.driver_requirements.pop(driver_name, None)
+            self.driver_tool_metadata.pop(driver_name, None)
             self.driver_load_failures.pop(driver_name, None)
             self.driver_states.pop(driver_name, None)
             self.entry_point_drivers.discard(driver_name)
@@ -293,6 +297,9 @@ class DeviceDriverManager:
 
                 self.plugins[driver_name] = driver_class
                 self.driver_requirements[driver_name] = tuple(getattr(driver_class, "REQUIRES", ()))
+                self.driver_tool_metadata[driver_name] = extract_owner_tool_metadata(
+                    driver_class, owner=f"driver:{driver_name}"
+                )
                 self.drivers[driver_name] = driver_class()
                 self.entry_point_drivers.add(driver_name)
                 if getattr(self, "_initialized", False):
@@ -301,6 +308,7 @@ class DeviceDriverManager:
             except Exception as e:
                 logger.error("Failed to load device driver entry point %s: %s", driver_name, str(e))
                 self.driver_requirements[driver_name] = ()
+                self.driver_tool_metadata[driver_name] = {}
                 self.driver_load_failures[driver_name] = Availability(
                     False,
                     f"{type(e).__name__}: {e}",
@@ -343,6 +351,9 @@ class DeviceDriverManager:
                     driver_instance = attr()
                     self.plugins[module_name] = module
                     self.driver_requirements[module_name] = tuple(getattr(attr, "REQUIRES", ()))
+                    self.driver_tool_metadata[module_name] = extract_owner_tool_metadata(
+                        attr, owner=f"driver:{module_name}"
+                    )
                     self.drivers[module_name] = driver_instance
                     self.filesystem_drivers.add(module_name)
                     logger.info(f"Loaded device plugin: {module_name} ({attr_name})")

@@ -30,14 +30,35 @@ def _make_fake_binary(directory: Path, name: str, version: str) -> Path:
     return binary
 
 
-def _wire_fake_managers(monkeypatch, tmp_path, *, plugins, drivers):
+def _wire_fake_managers(
+    monkeypatch,
+    tmp_path,
+    *,
+    plugins,
+    drivers,
+    plugin_metadata=None,
+    driver_metadata=None,
+):
     """Wire a hermetic ToolManager + fake plugin/driver managers with no JSON files."""
+    plugin_metadata = plugin_metadata or {}
+    driver_metadata = driver_metadata or {}
     mgr = ToolManager(cache_path=str(tmp_path / ".tools_cache.json"))
     fake_exploit_mgr = SimpleNamespace(
-        plugin_registry={name: {"requirements": tuple(reqs)} for name, reqs in plugins.items()}
+        plugin_registry={
+            name: {
+                "requirements": tuple(reqs),
+                **(
+                    {"tool_metadata": plugin_metadata[name]}
+                    if name in plugin_metadata
+                    else {}
+                ),
+            }
+            for name, reqs in plugins.items()
+        }
     )
     fake_device_mgr = SimpleNamespace(
-        driver_requirements={name: tuple(reqs) for name, reqs in drivers.items()}
+        driver_requirements={name: tuple(reqs) for name, reqs in drivers.items()},
+        driver_tool_metadata={name: meta for name, meta in driver_metadata.items()},
     )
 
     monkeypatch.setattr(tool_views, "get_tool_manager", lambda: mgr)
@@ -197,3 +218,43 @@ def test_linux_only_tool_excluded_from_missing_counts_on_macos(tmp_path, monkeyp
     assert body["system_health"]["status"] == "healthy"
     assert body["system_health"]["missing_tools"] == 0
     assert body["system_health"]["can_operate"] is True
+
+
+def test_owner_declared_metadata_and_bad_plugin_isolation_over_http(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    _make_fake_binary(bin_dir, "frida-ps", "16.5.2")
+    monkeypatch.setenv("PATH", str(bin_dir))
+
+    _wire_fake_managers(
+        monkeypatch,
+        tmp_path,
+        plugins={
+            "frida_ps": ("binary:frida-ps",),
+            "broken_wheel": ("binary:broken_bin",),
+        },
+        drivers={},
+        plugin_metadata={
+            "frida_ps": {
+                "frida-ps": {
+                    "description": "Frida process listing CLI",
+                    "install_hint": "pip install frida-tools",
+                    "min_version": "16.0",
+                }
+            },
+            "broken_wheel": ["not-a-mapping"],
+        },
+    )
+    monkeypatch.setattr(wiring, "FIRMWARE_TOOL_DECLARATIONS", {})
+
+    client = Client()
+    status_body = client.get("/api/tools_status/").json()
+    tools_by_name = {t["name"]: t for t in status_body["tools"]["all"]}
+    assert tools_by_name["frida-ps"]["available"] is True
+    assert tools_by_name["frida-ps"]["description"] == "Frida process listing CLI"
+    assert tools_by_name["frida-ps"]["install_hint"] == "pip install frida-tools"
+    assert tools_by_name["broken_bin"]["description"] == "External binary 'broken_bin' used by broken_wheel"
+
+    detail_body = client.get("/api/tools/frida-ps/").json()
+    assert detail_body["status"] == "success"
+    assert detail_body["tool"]["min_version"] == "16.0"
+    assert detail_body["tool"]["install_hint"] == "pip install frida-tools"

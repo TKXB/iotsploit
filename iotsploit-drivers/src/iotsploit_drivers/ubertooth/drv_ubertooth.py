@@ -20,6 +20,18 @@ logger = logging.getLogger(__name__)
 
 class UbertoothDriver(BaseDeviceDriver):
     REQUIRES = ("binary:ubertooth-util", "binary:ubertooth-btle", "backend:pyusb")
+    TOOL_METADATA = {
+        "ubertooth-util": {
+            "description": "Ubertooth One device control and firmware utility",
+            "install_hint": "sudo apt install ubertooth",
+            "min_version": "2018-12-R1",
+        },
+        "ubertooth-btle": {
+            "description": "Ubertooth Bluetooth Low Energy packet sniffer",
+            "install_hint": "sudo apt install ubertooth",
+            "min_version": "2018-12-R1",
+        },
+    }
     VENDOR_ID = 0x1D50
     PRODUCT_ID = 0x6002
 

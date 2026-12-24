@@ -181,6 +181,12 @@ _VLAN_PARAMETERS = {
 
 class EthernetVlanDriver(BaseDeviceDriver):
     REQUIRES = ("platform:linux", "binary:nmcli", "privileged-helper")
+    TOOL_METADATA = {
+        "nmcli": {
+            "description": "NetworkManager CLI for Ethernet VLAN and interface control",
+            "install_hint": "sudo apt install network-manager",
+        },
+    }
 
     def __init__(self):
         super().__init__({

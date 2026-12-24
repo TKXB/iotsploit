@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -30,81 +31,127 @@ TOOL_CACHE_TTL_SECONDS = 3600
 ALL_PLATFORMS: tuple[str, ...] = ("linux", "darwin", "windows")
 _VALID_PLATFORMS = frozenset(ALL_PLATFORMS)
 
-# Curated metadata defaults for known external binaries.
-# Tool membership itself is derived from loaded plugin/driver REQUIRES and
-# firmware programmer declarations; this catalog supplies human-readable
-# descriptions, install hints, and minimum versions without a separate config dir.
-TOOL_METADATA: Dict[str, Dict[str, Any]] = {
-    "nmap": {
-        "description": "Network host discovery and port scanner",
-        "install_hint": "sudo apt install nmap",
-        "min_version": "7.0",
-    },
-    "hydra": {
-        "description": "Parallelized network login brute-forcer",
-        "install_hint": "sudo apt install hydra",
-    },
-    "adb": {
-        "description": "Android Debug Bridge for device inspection and shell access",
-        "install_hint": "sudo apt install android-tools-adb",
-    },
-    "nmcli": {
-        "description": "NetworkManager CLI for Ethernet VLAN and interface control",
-        "install_hint": "sudo apt install network-manager",
-        "platforms": ["linux"],
-    },
-    "ubertooth-util": {
-        "description": "Ubertooth One device control and firmware utility",
-        "install_hint": "sudo apt install ubertooth",
-        "platforms": ["linux", "darwin"],
-        "min_version": "2018-12-R1",
-    },
-    "ubertooth-btle": {
-        "description": "Ubertooth Bluetooth Low Energy packet sniffer",
-        "install_hint": "sudo apt install ubertooth",
-        "platforms": ["linux", "darwin"],
-        "min_version": "2018-12-R1",
-    },
-    "esptool": {
-        "description": "ESP32/ESP8266 serial bootloader firmware flasher",
-        "install_hint": "pip install esptool",
-    },
-    "openocd": {
-        "description": "On-Chip Debugger for JTAG/SWD flashing and debugging",
-        "install_hint": "sudo apt install openocd",
-    },
-    "dfu-util": {
-        "description": "USB Device Firmware Upgrade (DFU) programmer",
-        "install_hint": "sudo apt install dfu-util",
-    },
-    "openFPGALoader": {
-        "description": "Universal FPGA bitstream programmer",
-        "install_hint": "sudo apt install openfpgaloader",
-    },
-    "greatfet_firmware": {
-        "description": "GreatFET One SPI/SRAM firmware updater",
-        "install_hint": "pip install greatfet",
-    },
-}
+# Allowed keys in owner-declared TOOL_METADATA[binary_name].
+# Platform gating lives solely in REQUIRES ("platform:<os>") so there is one source of truth.
+VALID_TOOL_METADATA_KEYS = frozenset(
+    {"description", "install_hint", "min_version", "max_version", "aliases"}
+)
+_SCALAR_METADATA_KEYS: tuple[str, ...] = (
+    "description",
+    "install_hint",
+    "min_version",
+    "max_version",
+)
+
+
+def normalize_tool_metadata(raw: Any, *, owner: str) -> Dict[str, Dict[str, Any]]:
+    """Validate and normalize owner-declared ``TOOL_METADATA`` defensively.
+
+    Returns ``{binary_name: {valid_field: value}}``. Never raises — malformed
+    entries from a third-party plugin/driver log a warning and are ignored so
+    other tools continue syncing cleanly.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        logger.warning(
+            "Ignoring invalid TOOL_METADATA on %s: expected mapping, got %s",
+            owner,
+            type(raw).__name__,
+        )
+        return {}
+
+    normalized: Dict[str, Dict[str, Any]] = {}
+    for raw_name, raw_spec in raw.items():
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            logger.warning(
+                "Ignoring non-string or empty tool key %r in TOOL_METADATA on %s",
+                raw_name,
+                owner,
+            )
+            continue
+        tool_name = raw_name.strip()
+        if not isinstance(raw_spec, Mapping):
+            logger.warning(
+                "Ignoring invalid TOOL_METADATA[%r] on %s: expected mapping, got %s",
+                tool_name,
+                owner,
+                type(raw_spec).__name__,
+            )
+            continue
+
+        cleaned: Dict[str, Any] = {}
+        for key, value in raw_spec.items():
+            if key not in VALID_TOOL_METADATA_KEYS:
+                logger.warning(
+                    "Ignoring unknown TOOL_METADATA key %r for tool %r on %s",
+                    key,
+                    tool_name,
+                    owner,
+                )
+                continue
+            if value is None:
+                continue
+            if key in _SCALAR_METADATA_KEYS:
+                if isinstance(value, str) and value.strip():
+                    cleaned[key] = value.strip()
+                else:
+                    logger.warning(
+                        "Ignoring invalid TOOL_METADATA[%r][%r] on %s: expected non-empty str",
+                        tool_name,
+                        key,
+                        owner,
+                    )
+            elif key == "aliases":
+                if isinstance(value, (list, tuple, set)) and not isinstance(value, (str, bytes)):
+                    valid_aliases = [
+                        item.strip()
+                        for item in value
+                        if isinstance(item, str) and item.strip()
+                    ]
+                    if len(valid_aliases) != len(value):
+                        logger.warning(
+                            "Dropped non-string or empty alias entries in TOOL_METADATA[%r] on %s",
+                            tool_name,
+                            owner,
+                        )
+                    if valid_aliases:
+                        cleaned["aliases"] = sorted(set(valid_aliases))
+                else:
+                    logger.warning(
+                        "Ignoring invalid TOOL_METADATA[%r]['aliases'] on %s: expected list of strings",
+                        tool_name,
+                        owner,
+                    )
+        if cleaned:
+            normalized[tool_name] = cleaned
+
+    return normalized
+
+
+def extract_owner_tool_metadata(owner_obj: Any, *, owner: str) -> Dict[str, Dict[str, Any]]:
+    """Safely read and validate ``TOOL_METADATA`` from a plugin, driver, or programmer class."""
+    try:
+        raw = getattr(owner_obj, "TOOL_METADATA", None)
+    except Exception as exc:
+        logger.warning("Failed reading TOOL_METADATA from %s: %s", owner, exc)
+        return {}
+    return normalize_tool_metadata(raw, owner=owner)
 
 
 def default_tool_metadata(name: str, used_by: Sequence[str] = ()) -> Dict[str, Any]:
-    """Return default metadata for ``name`` with sensible fallbacks."""
-    meta = TOOL_METADATA.get(name, {})
-    description = meta.get("description")
-    if not description:
-        if used_by:
-            description = f"External binary '{name}' used by {', '.join(used_by)}"
-        else:
-            description = f"External binary '{name}'"
-    install_hint = meta.get("install_hint") or f"Install '{name}' and ensure it is on PATH."
+    """Return generic fallback metadata for ``name`` when no owner declared it."""
+    if used_by:
+        description = f"External binary '{name}' used by {', '.join(used_by)}"
+    else:
+        description = f"External binary '{name}'"
     return {
         "description": description,
-        "install_hint": install_hint,
-        "min_version": meta.get("min_version"),
-        "max_version": meta.get("max_version"),
-        "aliases": list(meta.get("aliases", [])),
-        "platforms": list(meta.get("platforms", ALL_PLATFORMS)),
+        "install_hint": f"Install '{name}' and ensure it is on PATH.",
+        "min_version": None,
+        "max_version": None,
+        "aliases": [],
+        "platforms": list(ALL_PLATFORMS),
     }
 
 
@@ -579,24 +626,28 @@ class ToolManager:
         driver_requirements: Optional[Dict[str, Sequence[str]]] = None,
         firmware_tools: Optional[Dict[str, Sequence[str]]] = None,
         *,
+        plugin_metadata: Optional[Dict[str, Any]] = None,
+        driver_metadata: Optional[Dict[str, Any]] = None,
+        firmware_metadata: Optional[Dict[str, Any]] = None,
         probe: bool = True,
     ) -> Dict[str, ToolInfo]:
         """Reconcile derived tools from declared plugin, driver, and firmware requirements.
 
         Only namespaces explicitly passed (not ``None``) are replaced. Shared
-        binaries merge their ``used_by`` owners and platform constraints; a
-        derived tool is removed only when its last owner disappears.
+        binaries merge their ``used_by`` owners, platform constraints, and
+        owner-declared metadata; a derived tool is removed only when its last
+        owner disappears.
         """
-        namespace_inputs: List[tuple[str, Dict[str, Sequence[str]]]] = []
+        namespace_inputs: List[tuple[str, Dict[str, Sequence[str]], Dict[str, Any]]] = []
         if plugin_requirements is not None:
-            namespace_inputs.append(("plugin", plugin_requirements))
+            namespace_inputs.append(("plugin", plugin_requirements, plugin_metadata or {}))
         if driver_requirements is not None:
-            namespace_inputs.append(("driver", driver_requirements))
+            namespace_inputs.append(("driver", driver_requirements, driver_metadata or {}))
         if firmware_tools is not None:
-            namespace_inputs.append(("firmware", firmware_tools))
+            namespace_inputs.append(("firmware", firmware_tools, firmware_metadata or {}))
 
         with self._lock:
-            for namespace, owner_map in namespace_inputs:
+            for namespace, owner_map, metadata_map in namespace_inputs:
                 # Drop stale owner entries for this namespace first.
                 for owners in self._derived_owners.values():
                     for key in [k for k, spec in owners.items() if spec["namespace"] == namespace]:
@@ -613,6 +664,14 @@ class ToolManager:
                     ]
                     owner_platforms = _order_platforms(explicit_platforms) if explicit_platforms else None
 
+                    owner_key = f"{namespace}:{owner_name}"
+                    try:
+                        raw_owner_meta = metadata_map.get(owner_name) if isinstance(metadata_map, Mapping) else None
+                        validated_owner_meta = normalize_tool_metadata(raw_owner_meta, owner=owner_key)
+                    except Exception as exc:
+                        logger.warning("Failed to process TOOL_METADATA for %s: %s", owner_key, exc)
+                        validated_owner_meta = {}
+
                     for req in reqs:
                         kind, sep, value = req.partition(":")
                         if not sep or kind != "binary" or not value:
@@ -620,11 +679,11 @@ class ToolManager:
                         tool_name = value.strip()
                         if not tool_name:
                             continue
-                        owner_key = f"{namespace}:{owner_name}"
                         self._derived_owners.setdefault(tool_name, {})[owner_key] = {
                             "display": owner_name,
                             "namespace": namespace,
                             "platforms": owner_platforms,
+                            "metadata": dict(validated_owner_meta.get(tool_name, {})),
                         }
 
             revalidated = self._reconcile_derived_tools(probe=probe)
@@ -633,6 +692,59 @@ class ToolManager:
             self.registry.save_cache()
 
         return dict(self.registry.tools)
+
+    def _merge_owner_metadata(
+        self,
+        tool_name: str,
+        owners: Dict[str, Dict[str, Any]],
+        *,
+        used_by: Sequence[str],
+    ) -> Dict[str, Any]:
+        """Deterministically merge owner-declared metadata for ``tool_name``.
+
+        Owners are visited in sorted ``owner_key`` order. For scalar fields
+        (description, install_hint, min_version, max_version), the first
+        non-empty value wins and conflicts are logged as warnings. Aliases
+        are unioned deterministically. Missing fields fall back to
+        ``default_tool_metadata()``.
+        """
+        defaults = default_tool_metadata(tool_name, used_by=used_by)
+        chosen: Dict[str, Any] = {}
+        chosen_by: Dict[str, str] = {}
+        aliases: set[str] = set()
+
+        for owner_key, spec in sorted(owners.items()):
+            meta = spec.get("metadata") or {}
+            if not isinstance(meta, Mapping):
+                continue
+            for field_name in _SCALAR_METADATA_KEYS:
+                value = meta.get(field_name)
+                if not value:
+                    continue
+                if field_name not in chosen:
+                    chosen[field_name] = value
+                    chosen_by[field_name] = owner_key
+                elif chosen[field_name] != value:
+                    logger.warning(
+                        "Conflicting TOOL_METADATA for '%s' field '%s': keeping %r from %s, ignoring %r from %s",
+                        tool_name,
+                        field_name,
+                        chosen[field_name],
+                        chosen_by[field_name],
+                        value,
+                        owner_key,
+                    )
+            for alias in meta.get("aliases") or ():
+                aliases.add(alias)
+
+        return {
+            "description": chosen.get("description") or defaults["description"],
+            "install_hint": chosen.get("install_hint") or defaults["install_hint"],
+            "min_version": chosen.get("min_version", defaults["min_version"]),
+            "max_version": chosen.get("max_version", defaults["max_version"]),
+            "aliases": sorted(aliases) if aliases else list(defaults["aliases"]),
+            "platforms": list(defaults["platforms"]),
+        }
 
     def unregister_owner(self, owner: str) -> List[str]:
         """Remove a single owner and prune any derived tool whose last owner disappeared.
@@ -673,14 +785,14 @@ class ToolManager:
                 continue
 
             used_by = sorted({spec["display"] for spec in owners.values()})
-            defaults = default_tool_metadata(tool_name, used_by=used_by)
+            resolved = self._merge_owner_metadata(tool_name, owners, used_by=used_by)
 
             merged_platforms: set[str] = set()
             for spec in owners.values():
                 if spec["platforms"] is not None:
                     merged_platforms.update(spec["platforms"])
                 else:
-                    merged_platforms.update(defaults["platforms"])
+                    merged_platforms.update(resolved["platforms"])
             platforms = _order_platforms(list(merged_platforms))
 
             namespaces = {spec["namespace"] for spec in owners.values()}
@@ -694,20 +806,23 @@ class ToolManager:
             existing = self.registry.tools.get(tool_name)
             if existing is not None:
                 platforms_changed = existing.platforms != platforms
+                constraints_changed = (
+                    existing.min_version != resolved["min_version"]
+                    or existing.max_version != resolved["max_version"]
+                    or existing.aliases != resolved["aliases"]
+                )
                 existing.used_by = used_by
                 existing.platforms = platforms
                 existing.source = source
-                if not existing.description:
-                    existing.description = defaults["description"]
-                if not existing.install_hint:
-                    existing.install_hint = defaults["install_hint"]
-                if not existing.min_version and defaults["min_version"]:
-                    existing.min_version = defaults["min_version"]
-                if not existing.aliases and defaults["aliases"]:
-                    existing.aliases = list(defaults["aliases"])
+                existing.description = resolved["description"]
+                existing.install_hint = resolved["install_hint"]
+                existing.min_version = resolved["min_version"]
+                existing.max_version = resolved["max_version"]
+                existing.aliases = list(resolved["aliases"])
                 tool_info = existing
                 needs_probe = (
                     platforms_changed
+                    or constraints_changed
                     or not tool_info.last_checked
                     or (now - tool_info.last_checked) >= TOOL_CACHE_TTL_SECONDS
                     or (tool_info.path is not None and not os.path.exists(tool_info.path))
@@ -715,20 +830,34 @@ class ToolManager:
             else:
                 tool_info = ToolInfo(
                     name=tool_name,
-                    aliases=list(defaults["aliases"]),
+                    aliases=list(resolved["aliases"]),
                     platforms=platforms,
-                    min_version=defaults["min_version"],
-                    max_version=defaults["max_version"],
-                    description=defaults["description"],
+                    min_version=resolved["min_version"],
+                    max_version=resolved["max_version"],
+                    description=resolved["description"],
                     required=False,
-                    install_hint=defaults["install_hint"],
+                    install_hint=resolved["install_hint"],
                     source=source,
                     used_by=used_by,
                 )
                 self.registry.apply_cached_runtime(tool_info)
+                version_status_stale = False
+                if tool_info.version and tool_info.status in (
+                    ToolStatus.AVAILABLE,
+                    ToolStatus.VERSION_MISMATCH,
+                ):
+                    expected = (
+                        ToolStatus.AVAILABLE
+                        if self.validator._check_version_compatibility(tool_info)
+                        else ToolStatus.VERSION_MISMATCH
+                    )
+                    if tool_info.status != expected:
+                        tool_info.status = expected
+                        version_status_stale = True
                 self.registry.register_tool(tool_info)
                 needs_probe = (
-                    not tool_info.last_checked
+                    version_status_stale
+                    or not tool_info.last_checked
                     or (now - tool_info.last_checked) >= TOOL_CACHE_TTL_SECONDS
                     or (tool_info.path is not None and not os.path.exists(tool_info.path))
                     or not self.is_applicable(tool_info)
@@ -839,10 +968,22 @@ class ToolManager:
                     else "manual"
                 )
                 owner_key = f"{namespace}:{owner}"
+                owner_meta: Dict[str, Any] = {}
+                if description:
+                    owner_meta["description"] = description
+                if install_hint:
+                    owner_meta["install_hint"] = install_hint
+                if min_version:
+                    owner_meta["min_version"] = min_version
+                if max_version:
+                    owner_meta["max_version"] = max_version
+                if aliases:
+                    owner_meta["aliases"] = list(aliases)
                 self._derived_owners.setdefault(name, {})[owner_key] = {
                     "display": owner,
                     "namespace": namespace,
                     "platforms": _order_platforms(platforms) if platforms else None,
+                    "metadata": owner_meta,
                 }
             else:
                 self._manual_tools.add(name)

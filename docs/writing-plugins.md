@@ -82,7 +82,9 @@ hookimpl = pluggy.HookimplMarker("exploit_mgr")
 
 
 class MyScanPlugin(BasePlugin):
-    REQUIRES = ()  # "platform:linux", "module:can", "privileged-helper", "wifi"
+    REQUIRES = ()  # "platform:linux", "module:can", "binary:frida", "privileged-helper", "wifi"
+    # Optional metadata for any "binary:<name>" entry in REQUIRES (shown in Tools Status):
+    # TOOL_METADATA = {"frida": {"description": "...", "install_hint": "pip install frida-tools", "min_version": "16.0"}}
 
     def __init__(self):
         super().__init__({

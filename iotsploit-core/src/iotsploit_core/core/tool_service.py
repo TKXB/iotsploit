@@ -5,20 +5,9 @@ import json
 import logging
 from typing import Dict, List, Optional, Any, Tuple
 
-from .tool_manager import get_tool_manager, ExecutionResult
+from .tool_manager import extract_owner_tool_metadata, get_tool_manager, ExecutionResult
 
 logger = logging.getLogger(__name__)
-
-# Declarative binary dependencies for built-in firmware programmers.
-# Used by ToolManager.sync_from_requirements() so firmware tools appear in
-# Tools Status without requiring FirmwareToolService to be instantiated first.
-FIRMWARE_TOOL_DECLARATIONS: Dict[str, Tuple[str, ...]] = {
-    "ESP32Programmer": ("binary:esptool",),
-    "STM32Programmer": ("binary:openocd",),
-    "DFUProgrammer": ("binary:dfu-util",),
-    "FPGAProgrammer": ("binary:openFPGALoader",),
-    "GreatFETProgrammer": ("binary:greatfet_firmware",),
-}
 
 class ToolService:
     """
@@ -256,7 +245,15 @@ class BaseProgrammer:
 
 class ESP32Programmer(BaseProgrammer):
     """ESP32 device programmer using esptool"""
-    
+
+    REQUIRES: Tuple[str, ...] = ("binary:esptool",)
+    TOOL_METADATA: Dict[str, Dict[str, Any]] = {
+        "esptool": {
+            "description": "ESP32/ESP8266 serial bootloader firmware flasher",
+            "install_hint": "pip install esptool",
+        },
+    }
+
     def __init__(self, tool_service: 'ToolService'):
         super().__init__(tool_service)
         self.tool_service.register_tool(
@@ -360,7 +357,15 @@ class ESP32Programmer(BaseProgrammer):
 
 class STM32Programmer(BaseProgrammer):
     """STM32 device programmer using OpenOCD"""
-    
+
+    REQUIRES: Tuple[str, ...] = ("binary:openocd",)
+    TOOL_METADATA: Dict[str, Dict[str, Any]] = {
+        "openocd": {
+            "description": "On-Chip Debugger for JTAG/SWD flashing and debugging",
+            "install_hint": "sudo apt install openocd",
+        },
+    }
+
     def __init__(self, tool_service: 'ToolService'):
         super().__init__(tool_service)
         self.tool_service.register_tool(
@@ -413,7 +418,15 @@ exit
 
 class DFUProgrammer(BaseProgrammer):
     """DFU device programmer using dfu-util"""
-    
+
+    REQUIRES: Tuple[str, ...] = ("binary:dfu-util",)
+    TOOL_METADATA: Dict[str, Dict[str, Any]] = {
+        "dfu-util": {
+            "description": "USB Device Firmware Upgrade (DFU) programmer",
+            "install_hint": "sudo apt install dfu-util",
+        },
+    }
+
     def __init__(self, tool_service: 'ToolService'):
         super().__init__(tool_service)
         self.tool_service.register_tool(
@@ -446,7 +459,15 @@ class DFUProgrammer(BaseProgrammer):
 
 class FPGAProgrammer(BaseProgrammer):
     """FPGA programmer using openFPGALoader"""
-    
+
+    REQUIRES: Tuple[str, ...] = ("binary:openFPGALoader",)
+    TOOL_METADATA: Dict[str, Dict[str, Any]] = {
+        "openFPGALoader": {
+            "description": "Universal FPGA bitstream programmer",
+            "install_hint": "sudo apt install openfpgaloader",
+        },
+    }
+
     def __init__(self, tool_service: 'ToolService'):
         super().__init__(tool_service)
         self.tool_service.register_tool(
@@ -512,7 +533,15 @@ class FPGAProgrammer(BaseProgrammer):
 
 class GreatFETProgrammer(BaseProgrammer):
     """GreatFET programmer using greatfet_firmware"""
-    
+
+    REQUIRES: Tuple[str, ...] = ("binary:greatfet_firmware",)
+    TOOL_METADATA: Dict[str, Dict[str, Any]] = {
+        "greatfet_firmware": {
+            "description": "GreatFET One SPI/SRAM firmware updater",
+            "install_hint": "pip install greatfet",
+        },
+    }
+
     def __init__(self, tool_service: 'ToolService'):
         super().__init__(tool_service)
         self.tool_service.register_tool(
@@ -547,6 +576,25 @@ class GreatFETProgrammer(BaseProgrammer):
             args.extend(['-b', board])
         
         return self.execute_tool('greatfet_firmware', args, timeout=300)
+
+_BUILTIN_PROGRAMMERS = (
+    ESP32Programmer,
+    STM32Programmer,
+    DFUProgrammer,
+    FPGAProgrammer,
+    GreatFETProgrammer,
+)
+
+# Built from the explicit programmer classes above so firmware tools and their
+# metadata appear in Tools Status without instantiating FirmwareToolService first.
+FIRMWARE_TOOL_DECLARATIONS: Dict[str, Tuple[str, ...]] = {
+    cls.__name__: tuple(cls.REQUIRES) for cls in _BUILTIN_PROGRAMMERS
+}
+FIRMWARE_TOOL_METADATA: Dict[str, Dict[str, Dict[str, Any]]] = {
+    cls.__name__: extract_owner_tool_metadata(cls, owner=f"firmware:{cls.__name__}")
+    for cls in _BUILTIN_PROGRAMMERS
+}
+
 
 class FirmwareToolService(ToolService):
     """Tool service specialized for firmware operations.
