@@ -1,10 +1,14 @@
+import hashlib
 import logging
 import os
 import re
+import shlex
+import stat
 import subprocess
 import tempfile
 import threading
 import uuid
+from contextlib import suppress
 from typing import NamedTuple
 
 from iotsploit_django.tools.usb_mgr import USB_Mgr
@@ -947,7 +951,7 @@ class ADB_Mgr:
 
 
 class SessionADB:
-    """Bind to an authorized USB transport without changing daemon privileges."""
+    """Bind to an authorized USB or TCP/IP ADB transport without changing daemon privileges."""
 
     root = "/sdcard/Download"
     caps = {"files": True, "exec": True}
@@ -957,12 +961,14 @@ class SessionADB:
             raise ValueError
         self.manager = ADB_Mgr.Instance()
         self.serial = serial
+        self.target_label = serial
+        self.default_dir = self.root
         self.transport = self._transport()
         self.check()
 
     def _transport(self):
         matches = [d for d in self.manager.list_devices() if d.serial == self.serial]
-        if len(matches) != 1 or not matches[0].usb or not matches[0].transport_id:
+        if len(matches) != 1 or not matches[0].transport_id:
             raise ConnectionError
         return matches[0].transport_id
 
@@ -999,8 +1005,78 @@ class SessionADB:
             raise ValueError
         return self.root + "/" + path
 
+    def _transfer_path(self, path):
+        if path == ".":
+            return self.root
+        if path.startswith("/"):
+            return path
+        return f"{self.root}/{path}"
+
+    @staticmethod
+    def _raise_adb_transfer_error(result):
+        text = (result.stderr or b"") + b"\n" + (result.stdout or b"")
+        lower = text.lower()
+        if b"adb:" in lower or b"error: device" in lower or b"device offline" in lower or b"not found" in lower:
+            raise ConnectionError
+        if b"does not exist" in lower or b"no such file" in lower:
+            raise FileNotFoundError
+        if b"permission denied" in lower or b"read-only file system" in lower:
+            raise PermissionError
+        raise OSError
+
     def list(self, path):
-        return self._shell(f"ls -1 {self._path(path)}").stdout.decode().splitlines()[:100]
+        target = shlex.quote(path) if path.startswith("/") else self._path(path)
+        return self._shell(f"ls -1 {target}").stdout.decode(errors="replace").splitlines()[:100]
+
+    def list_detailed(self, path):
+        target = shlex.quote(self._transfer_path(path))
+        raw = self._shell(f"ls -1p {target}").stdout.decode(errors="replace").splitlines()[:100]
+        items = []
+        for entry in raw:
+            if not entry:
+                continue
+            is_dir = entry.endswith("/")
+            items.append({"name": entry.rstrip("/"), "is_dir": is_dir, "size": None})
+        items.sort(key=lambda item: (not item["is_dir"], item["name"].lower()))
+        return items
+
+    def pull(self, remote_path, dest_path, limit):
+        target = self._transfer_path(remote_path)
+        self.check()
+        result = self._run("pull", target, str(dest_path), timeout=120)
+        if result.returncode != 0:
+            with suppress(OSError):
+                os.unlink(dest_path)
+            self._raise_adb_transfer_error(result)
+        if not os.path.isfile(dest_path):
+            raise FileNotFoundError
+        size = os.path.getsize(dest_path)
+        if size > limit:
+            with suppress(OSError):
+                os.unlink(dest_path)
+            raise OverflowError
+        hasher = hashlib.sha256()
+        with open(dest_path, "rb") as fh:
+            while chunk := fh.read(65536):
+                hasher.update(chunk)
+        return size, hasher.hexdigest()
+
+    def push(self, src_path, remote_path, limit):
+        src_stat = os.stat(src_path)
+        if not stat.S_ISREG(src_stat.st_mode):
+            raise ValueError
+        if src_stat.st_size > limit:
+            raise OverflowError
+        target = self._transfer_path(remote_path)
+        self.check()
+        result = self._run("push", str(src_path), target, timeout=120)
+        if result.returncode != 0:
+            self._raise_adb_transfer_error(result)
+        hasher = hashlib.sha256()
+        with open(src_path, "rb") as fh:
+            while chunk := fh.read(65536):
+                hasher.update(chunk)
+        return src_stat.st_size, hasher.hexdigest()
 
     def read(self, path, limit):
         return self._shell(f"head -c {limit + 1} {self._path(path)}").stdout

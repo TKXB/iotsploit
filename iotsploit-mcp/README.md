@@ -136,13 +136,17 @@ poetry run python -m iotsploit_mcp.remote_login adb USB_SERIAL
   Verify the first connection on a trusted network or preload the host key.
   A changed key blocks login. The login probes SFTP and runs `pwd` to check
   exec availability. No remote directory or service is installed.
-- Android requires an authorized USB transport with shell UID 2000. It uses
-  single filenames in the existing `/sdcard/Download` folder. A changed USB
-  transport or unexpected privilege invalidates the session.
+- Android accepts an authorized USB or TCP/IP ADB transport (e.g.
+  `192.168.78.166:5555`) with shell UID 2000. Text `remote_read`/`remote_write`
+  use single filenames in `/sdcard/Download`; binary `remote_pull`/`remote_push`
+  support both relative and absolute paths. A changed transport ID or unexpected
+  privilege invalidates the session.
 - Give the trusted local client the single-use ticket within 60 seconds.
   Call `remote_open(ticket)` and use the returned `session_id` as `sid`.
   Treat both as bearer secrets. A session closes after 15 idle minutes,
   on backend restart or on `remote_close(sid)`.
+- `remote_sessions()` lists active SSH and ADB sessions with transport, target,
+  default directory, capabilities, and remaining idle time.
 - `remote_list(sid, path=".")` returns up to 100 names.
   `remote_read(sid, path)` returns UTF-8 text and `sha256`.
   Use relative paths with letters, digits, underscores, dots and hyphens.
@@ -154,6 +158,15 @@ poetry run python -m iotsploit_mcp.remote_login adb USB_SERIAL
   and verifies by reading back. SSH replacement requires POSIX rename support.
   Avoid concurrent writers. The final check and rename are separate operations.
   Re-read after an interrupted save before retrying.
+- `remote_pull(sid, remote_path, local_path=None)` pulls an arbitrary or binary
+  file (up to `IOTSPLOIT_REMOTE_TRANSFER_MAX_BYTES`, default 50 MiB) from the
+  target into Django's `uploads/remote_transfers/` area (returning `host_path`,
+  `file_path`, `download_url`, `size_bytes`, `sha256`) and optionally copies it
+  to `local_path` on the rig.
+- `remote_push(sid, remote_path, local_path=None, file_path=None)` pushes an
+  arbitrary or binary file from the rig (`local_path`) or Django's managed
+  uploads area (`file_path`) to `remote_path` on the target and returns
+  `size_bytes` and `sha256`.
 - `remote_exec(sid, cmd, timeout=30)` runs a shell command on the connected
   target and returns stdout, stderr and the exit code. The timeout is 1–30
   seconds and output is limited to 64 KiB. A timeout invalidates the session

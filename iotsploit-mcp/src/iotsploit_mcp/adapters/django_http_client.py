@@ -204,13 +204,14 @@ class DjangoHttpClient:
             or url.fragment
         ):
             raise ValueError("Remote sessions require a literal loopback Django URL")
+        read_timeout = 180 if action in ("pull", "push") else 60
         with requests.Session() as session:
             session.trust_env = False
             response = session.post(
                 self.url(f"/api/remote/{action}/"),
                 json=payload,
                 allow_redirects=False,
-                timeout=(3, 60),
+                timeout=(3, read_timeout),
             )
         if response.status_code != 200:
             raise DjangoHttpError("Remote request refused", status_code=response.status_code)

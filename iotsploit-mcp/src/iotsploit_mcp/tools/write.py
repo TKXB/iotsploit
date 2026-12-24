@@ -462,7 +462,7 @@ def register_write_tools(
 
         For SSH: pass host, user, optional port (default 22), and either key_path
         (a private key file on the rig, preferred) or password.
-        For ADB: pass serial (authorized USB device serial).
+        For ADB: pass serial (authorized USB or TCP/IP device serial, e.g. 192.168.78.166:5555).
         Returns {session_id, caps} on success.
         """
 
@@ -518,3 +518,39 @@ def register_write_tools(
     def remote_exec(sid: str, cmd: str, timeout: int = 30) -> dict[str, Any]:
         """Run a shell command on the connected target. Timeout is 1–30 seconds."""
         return _call("remote_exec", lambda: client().remote("exec", sid=sid, cmd=cmd, timeout=timeout))
+
+    @mcp.tool()
+    def remote_pull(
+        sid: str,
+        remote_path: str,
+        local_path: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Pull an arbitrary or binary file from an active SSH or ADB session to the local host.
+
+        Saves the file to Django's managed uploads/remote_transfers/ area (returning
+        host_path, file_path, download_url, size_bytes, and sha256) and optionally
+        copies it to local_path on the rig.
+        """
+        payload: dict[str, Any] = {"sid": sid, "remote_path": remote_path}
+        if local_path is not None:
+            payload["local_path"] = local_path
+        return _call("remote_pull", lambda: client().remote("pull", **payload))
+
+    @mcp.tool()
+    def remote_push(
+        sid: str,
+        remote_path: str,
+        local_path: Optional[str] = None,
+        file_path: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Push an arbitrary or binary file from the host to an active SSH or ADB session.
+
+        Supply either local_path (a file path on the rig) or file_path (a relative
+        path from Django's managed uploads area). Returns size_bytes and sha256.
+        """
+        payload: dict[str, Any] = {"sid": sid, "remote_path": remote_path}
+        if local_path is not None:
+            payload["local_path"] = local_path
+        if file_path is not None:
+            payload["file_path"] = file_path
+        return _call("remote_push", lambda: client().remote("push", **payload))

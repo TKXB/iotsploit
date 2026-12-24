@@ -9,11 +9,15 @@ Legacy SSH_Mgr accepts unknown host keys. SessionSSH separately loads
 known hosts and persists first-use keys on the rig.
 """
 
+import hashlib
 import io
 import logging
+import os
+import secrets
 import stat
 import threading
 import time
+from contextlib import suppress
 from itertools import islice
 from pathlib import Path
 from typing import Any
@@ -139,6 +143,8 @@ class SessionSSH:
         known.touch(mode=0o600, exist_ok=True)
         self.client = paramiko.SSHClient()
         self.sftp = None
+        self.target_label = f"{user}@{host}:{port}"
+        self.default_dir = "."
         try:
             self.client.load_system_host_keys()
             self.client.load_host_keys(str(known))
@@ -161,6 +167,7 @@ class SessionSSH:
                 self.sftp = self.client.open_sftp()
                 self.sftp.get_channel().settimeout(10)
                 self.sftp.chdir(".")
+                self.default_dir = self.sftp.getcwd() or "."
             except (OSError, paramiko.SSHException):
                 if self.sftp:
                     self.sftp.close()
@@ -196,8 +203,15 @@ class SessionSSH:
                 raise PermissionError
         return info
 
+    def _stat_dir(self, path):
+        if not self.sftp:
+            raise PermissionError
+        if path.startswith("/"):
+            return self.sftp.stat(path)
+        return self._stat(path)
+
     def list(self, path):
-        if not stat.S_ISDIR(self._stat(path).st_mode):
+        if not stat.S_ISDIR(self._stat_dir(path).st_mode):
             raise NotADirectoryError
         # Use a short-lived channel so unread directory responses cannot
         # interfere with later SFTP calls when we stop at 100 entries.
@@ -205,6 +219,96 @@ class SessionSSH:
             listing.get_channel().settimeout(10)
             listing.chdir(self.sftp.getcwd())
             return [entry.filename for entry in islice(listing.listdir_iter(path, read_aheads=1), 100)]
+
+    def list_detailed(self, path):
+        if not stat.S_ISDIR(self._stat_dir(path).st_mode):
+            raise NotADirectoryError
+        with self.client.open_sftp() as listing:
+            listing.get_channel().settimeout(10)
+            listing.chdir(self.sftp.getcwd())
+            items = [
+                {
+                    "name": entry.filename,
+                    "is_dir": stat.S_ISDIR(entry.st_mode or 0),
+                    "size": entry.st_size,
+                }
+                for entry in islice(listing.listdir_iter(path, read_aheads=1), 100)
+            ]
+        items.sort(key=lambda item: (not item["is_dir"], item["name"].lower()))
+        return items
+
+    def pull(self, remote_path, dest_path, limit):
+        if not self.sftp:
+            raise PermissionError
+        info = self.sftp.lstat(remote_path)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise PermissionError
+        if info.st_size is not None and info.st_size > limit:
+            raise OverflowError
+        hasher = hashlib.sha256()
+        total = 0
+        try:
+            with self.sftp.open(remote_path, "rb") as src, open(dest_path, "wb") as dst:
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > limit:
+                        raise OverflowError
+                    hasher.update(chunk)
+                    dst.write(chunk)
+        except Exception:
+            with suppress(OSError):
+                os.unlink(dest_path)
+            raise
+        return total, hasher.hexdigest()
+
+    def push(self, src_path, remote_path, limit):
+        if not self.sftp:
+            raise PermissionError
+        src_stat = os.stat(src_path)
+        if not stat.S_ISREG(src_stat.st_mode):
+            raise ValueError
+        if src_stat.st_size > limit:
+            raise OverflowError
+        parent, sep, _ = remote_path.rpartition("/")
+        parent_dir = (parent or "/") if sep else "."
+        if not stat.S_ISDIR(self._stat_dir(parent_dir).st_mode):
+            raise NotADirectoryError
+        existing = False
+        mode = 0o644
+        try:
+            existing_info = self.sftp.lstat(remote_path)
+        except FileNotFoundError:
+            existing_info = None
+        if existing_info is not None:
+            if stat.S_ISLNK(existing_info.st_mode) or not stat.S_ISREG(existing_info.st_mode):
+                raise PermissionError
+            existing = True
+            mode = (existing_info.st_mode & 0o777) or 0o644
+        stage_prefix = f"{parent_dir.rstrip('/')}/" if sep else ""
+        stage = f"{stage_prefix}stage_{secrets.token_hex(16)}"
+        hasher = hashlib.sha256()
+        total = 0
+        try:
+            with open(src_path, "rb") as src, self.sftp.open(stage, "wx") as dst:
+                self.sftp.chmod(stage, 0o600)
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > limit:
+                        raise OverflowError
+                    hasher.update(chunk)
+                    dst.write(chunk)
+            self.sftp.chmod(stage, mode)
+            self.commit(stage, remote_path, existing)
+            return total, hasher.hexdigest()
+        finally:
+            with suppress(Exception):
+                self.discard(stage)
 
     def read(self, path, limit):
         if not stat.S_ISREG(self._stat(path).st_mode):

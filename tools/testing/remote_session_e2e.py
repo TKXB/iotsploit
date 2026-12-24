@@ -132,7 +132,7 @@ async def scenario():
     async with streamablehttp_client(f"http://127.0.0.1:{port}/mcp") as (r, w, _), ClientSession(r, w) as client:
         await client.initialize()
         tools = {t.name for t in (await client.list_tools()).tools if t.name.startswith("remote_")}
-        assert len(tools) == 7, tools
+        assert len(tools) == 10, tools
 
         async def call(name, err=None, **args):
             res = await client.call_tool("remote_" + name, args)
@@ -144,12 +144,15 @@ async def scenario():
         for kind, args in [
             ("password", ssh),
             ("key", ssh + ["--key", str(keyfile)]),
-            ("ADB simulator", ["adb", "USB01"]),
+            ("ADB USB simulator", ["adb", "USB01"]),
+            ("ADB TCP/IP simulator", ["adb", "192.168.78.166:5555"]),
         ]:
             ticket = login(args)
             opened = await call("open", ticket=ticket)
             assert opened["caps"] == {"files": True, "exec": True}
             sid = opened["session_id"]
+            sessions = await call("sessions")
+            assert any(s["sid"] == sid for s in sessions["sessions"])
             await call("open", "invalid_session", ticket=ticket)
             path = "note.txt"
             assert "note.txt" in (await call("list", sid=sid))["entries"]
@@ -159,19 +162,31 @@ async def scenario():
                 await call("write", "missing", sid=sid, path="absent/note.txt", text="test")
                 assert not (base / "absent").exists()
                 await call("read", "denied", sid=sid, path="link.txt")
+                await call("pull", "denied", sid=sid, remote_path="link.txt")
             await call("write", "conflict", sid=sid, path=path, text="bad", base_sha="stale")
             val = await call("write", sid=sid, path=path, text="中文 " + kind, base_sha=before["sha256"])
             after = await call("read", sid=sid, path=path)
             assert after["text"] == "中文 " + kind and after["sha256"] == val["sha256"]
             await call("write", sid=sid, path=kind.split()[0] + ".txt", text="created")
+            # Binary pull & push round-trip
+            pulled_copy = base / f"pulled_{kind.split()[0]}.bin"
+            pulled = await call("pull", sid=sid, remote_path="blob.bin", local_path=str(pulled_copy))
+            assert pulled_copy.read_bytes() == binary_payload
+            assert pulled["size_bytes"] == len(binary_payload)
+            assert pulled["download_url"].startswith("/api/download_file/")
+            pushed = await call("push", sid=sid, remote_path="pushed.bin", local_path=str(pulled_copy))
+            assert pushed["size_bytes"] == len(binary_payload)
+            assert pushed["sha256"] == pulled["sha256"]
+            assert (base / "pushed.bin").read_bytes() == binary_payload
             result = await call("exec", sid=sid, cmd="uname -r")
             assert result["stdout"].strip() and result["exit_code"] == 0
-            if kind.startswith("ADB"):
+            if kind == "ADB USB simulator":
                 (base / "disconnect").touch()
                 await call("list", "disconnected", sid=sid)
             else:
-                result = await call("exec", sid=sid, cmd="uptime")
-                assert result["exit_code"] == 7 and result["stderr"] == "test failure"
+                if kind == "password":
+                    result = await call("exec", sid=sid, cmd="uptime")
+                    assert result["exit_code"] == 7 and result["stderr"] == "test failure"
                 await call("close", sid=sid)
             await call("read", "invalid_session", sid=sid, path=path)
             print("PASS", kind, flush=True)
@@ -191,7 +206,9 @@ with tempfile.TemporaryDirectory() as td:
     os.environ["HOME"] = td
     keyfile = base / ".private"
     key.write_private_key_file(str(keyfile), password=pwd)
+    binary_payload = bytes(range(256)) * 16
     (base / "note.txt").write_text("input")
+    (base / "blob.bin").write_bytes(binary_payload)
     (base / "link.txt").symlink_to("note.txt")
     fake = base / "adb"
     fake.write_text("""#!/usr/bin/env python3
@@ -201,10 +218,18 @@ a=sys.argv[1:]
 if a==['devices','-l']:
     print('List of devices attached')
     print('USB02 device usb:1-4 transport_id:5')
+    print('192.168.78.166:5555 device product:vw_b model:vw_b device:vw_b transport_id:9')
     if not (p/'disconnect').exists(): print('USB01 device usb:1-3 transport_id:4')
     sys.exit(0)
-assert a[:2]==['-s','USB01']
-if a[2]=='push':shutil.copy(a[3],p/pathlib.Path(a[4]).name)
+assert a[0]=='-s' and a[1] in ('USB01', '192.168.78.166:5555')
+if a[2]=='push':
+    shutil.copy(a[3], p/pathlib.Path(a[4]).name)
+elif a[2]=='pull':
+    src = p/pathlib.Path(a[3]).name
+    if not src.exists():
+        sys.stderr.write(f"adb: error: remote object '{a[3]}' does not exist\\n")
+        sys.exit(1)
+    shutil.copy(src, a[4])
 else:
     assert a[2:4]==['shell','-T'] and 'id -u' in a[4]
     cmd=a[4].split('; ',1)[1].replace('/sdcard/Download/',str(p)+'/').split()

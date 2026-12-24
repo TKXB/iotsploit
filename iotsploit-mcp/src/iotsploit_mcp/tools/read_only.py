@@ -434,8 +434,13 @@ def register_read_only_tools(
     if not read_only:
 
         @mcp.tool()
+        def remote_sessions() -> dict[str, Any]:
+            """List currently active SSH and ADB remote-login sessions."""
+            return _call("remote_sessions", lambda: client().remote("sessions"))
+
+        @mcp.tool()
         def remote_list(sid: str, path: str = ".") -> dict[str, Any]:
-            """List up to 100 names at a relative path on the connected target."""
+            """List up to 100 names at a relative or absolute path on the connected target."""
             return _call("remote_list", lambda: client().remote("list", sid=sid, path=path))
 
         @mcp.tool()
