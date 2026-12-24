@@ -15,8 +15,16 @@ def main():
     ssh.add_argument("user")
     ssh.add_argument("--port", type=int, default=22)
     ssh.add_argument("--key", type=Path)
-    targets.add_parser("adb").add_argument("serial")
+    adb = targets.add_parser("adb")
+    adb.add_argument("serial")
+    adb.add_argument("--host")
+    adb.add_argument("--port", type=int)
     login = vars(parser.parse_args())
+    if login["transport"] == "adb":
+        if login.get("host") is None:
+            login.pop("host", None)
+        if login.get("port") is None:
+            login.pop("port", None)
     if login["transport"] == "ssh":
         key = login.pop("key")
         if key:

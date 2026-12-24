@@ -130,6 +130,60 @@ def test_adb_allows_tcpip_transport_without_usb_field(monkeypatch):
         session.check()
 
 
+def test_adb_remote_server_isolation_and_no_fallback(api, monkeypatch):
+    """Remote ADB server sessions pass -H/-P everywhere and never fall back to another server."""
+    server_devices = {
+        (None, None): [_ADBDevice("58434cd2", "device", "1", "usb-local")],
+        ("192.168.1.1", 5555): [_ADBDevice("58434cd2", "device", "2", "usb-remote")],
+    }
+    manager = Mock(_adb_path="/usr/bin/adb")
+    manager.list_devices.side_effect = lambda *, host=None, port=None: list(server_devices.get((host, port), []))
+    monkeypatch.setattr("iotsploit_django.tools.adb_mgr.ADB_Mgr.Instance", lambda: manager)
+    monkeypatch.setattr(views.threading, "Timer", Mock())
+
+    cmds = []
+
+    def fake_subprocess_run(cmd, **kwargs):
+        cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, b"ok\n", b"")
+
+    monkeypatch.setattr("iotsploit_django.tools.adb_mgr.subprocess.run", fake_subprocess_run)
+
+    login_res = api("login", transport="adb", serial="58434cd2", host="192.168.1.1", port=5555)
+    assert login_res["status"] == "ok"
+    sid = api("open", ticket=login_res["ticket"])["session_id"]
+
+    sessions_res = api("sessions")
+    assert any(s["target"] == "58434cd2@192.168.1.1:5555" for s in sessions_res["sessions"])
+
+    exec_res = api("exec", sid=sid, cmd="id")
+    assert exec_res["status"] == "ok"
+    assert cmds[0][:6] == ["/usr/bin/adb", "-H", "192.168.1.1", "-P", "5555", "-s"]
+    assert cmds[0][6] == "58434cd2"
+
+    # Drop the remote server while the local server still has the same serial:
+    # the session must fail with disconnected, never falling back to local.
+    server_devices[("192.168.1.1", 5555)] = []
+    assert api("exec", sid=sid, cmd="id")["error"] == "disconnected"
+    assert api("exec", sid=sid, cmd="id")["error"] == "invalid_session"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"serial": "-s"},
+        {"serial": "58434cd2", "host": ""},
+        {"serial": "58434cd2", "host": "-bad"},
+        {"serial": "58434cd2", "host": "192.168.1.1;id"},
+        {"serial": "58434cd2", "port": 0},
+        {"serial": "58434cd2", "port": 70000},
+        {"serial": "58434cd2", "port": "5555"},
+    ],
+)
+def test_adb_rejects_invalid_server_params(api, kwargs):
+    assert api("login", transport="adb", **kwargs)["error"] == "invalid_input"
+
+
 @pytest.mark.parametrize("path", ["../x", "a//b", "a/./b", "x;pwd", "bad\nname", "", "dir/", None])
 def test_pull_push_rejects_bad_remote_paths(api, path):
     remote = Mock(caps={"files": True})

@@ -92,7 +92,7 @@ class ADB_Mgr:
             self._adb_path = PathResolver().resolve_tool_path("adb")
             self._initialized = True
 
-    def _run_adb(self, args, *, serial=None, timeout=None):
+    def _run_adb(self, args, *, serial=None, host=None, port=None, timeout=None):
         """Run an adb command as an argument list.
 
         Never uses ``shell=True`` — all values are passed as list elements
@@ -101,6 +101,8 @@ class ADB_Mgr:
         Args:
             args: list of adb sub-command arguments (e.g. ["shell", "ls"])
             serial: device serial; when set, ``-s <serial>`` is inserted
+            host: remote ADB server host; when set, ``-H <host>`` is inserted
+            port: remote ADB server port; when set, ``-P <port>`` is inserted
             timeout: command timeout in seconds (default: ``__adb_timeout``)
 
         Returns:
@@ -111,6 +113,10 @@ class ADB_Mgr:
         if not self._adb_path:
             raise RuntimeError("Required tool is unavailable: adb")
         cmd = [self._adb_path]
+        if host:
+            cmd.extend(["-H", host])
+        if port is not None:
+            cmd.extend(["-P", str(port)])
         if serial:
             cmd.extend(["-s", serial])
         cmd.extend(args)
@@ -270,15 +276,19 @@ class ADB_Mgr:
         logger.info(f"Serial: {device_serial_checked} Not Found IN ADB Devices")
         return False
 
-    def list_devices(self):
+    def list_devices(self, *, host=None, port=None):
         """
         Check ADB connection status.
+
+        Args:
+            host: optional remote ADB server host (``-H``)
+            port: optional remote ADB server port (``-P``)
 
         Returns:
             List of ``_ADBDevice`` records in ``device`` state.
         """
         try:
-            result = self._run_adb(["devices", "-l"])
+            result = self._run_adb(["devices", "-l"], host=host, port=port)
         except FileNotFoundError:
             logger.error("ADB not found. Please install ADB and add it to your PATH")
             return []
@@ -287,6 +297,10 @@ class ADB_Mgr:
             return []
         except Exception:
             logger.exception("ADB List Devices Fail!")
+            return []
+
+        if getattr(result, "returncode", 0) != 0:
+            logger.warning("ADB devices command failed with exit code %s", result.returncode)
             return []
 
         devices = []
@@ -951,23 +965,53 @@ class ADB_Mgr:
 
 
 class SessionADB:
-    """Bind to an authorized USB or TCP/IP ADB transport without changing daemon privileges."""
+    """Bind to an authorized USB, TCP/IP, or remote-server ADB transport without changing daemon privileges."""
 
     root = "/sdcard/Download"
     caps = {"files": True, "exec": True}
 
-    def __init__(self, serial):
-        if not isinstance(serial, str) or not serial:
+    def __init__(self, serial, host=None, port=None):
+        if not isinstance(serial, str) or not serial or serial.startswith("-"):
             raise ValueError
+        if host is not None:
+            if (
+                not isinstance(host, str)
+                or not host
+                or host.startswith("-")
+                or not re.fullmatch(r"[A-Za-z0-9._:\[\]-]+", host)
+            ):
+                raise ValueError
+        if port is not None:
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise ValueError
         self.manager = ADB_Mgr.Instance()
         self.serial = serial
-        self.target_label = serial
+        self.host = host
+        self.port = port
+        self._server_args = []
+        if host is not None:
+            self._server_args.extend(["-H", host])
+        if port is not None:
+            self._server_args.extend(["-P", str(port)])
+        if host is not None and port is not None:
+            self.target_label = f"{serial}@{host}:{port}"
+        elif host is not None:
+            self.target_label = f"{serial}@{host}"
+        elif port is not None:
+            self.target_label = f"{serial}@127.0.0.1:{port}"
+        else:
+            self.target_label = serial
         self.default_dir = self.root
         self.transport = self._transport()
         self.check()
 
+    def _list_devices(self):
+        if self.host is None and self.port is None:
+            return self.manager.list_devices()
+        return self.manager.list_devices(host=self.host, port=self.port)
+
     def _transport(self):
-        matches = [d for d in self.manager.list_devices() if d.serial == self.serial]
+        matches = [d for d in self._list_devices() if d.serial == self.serial]
         if len(matches) != 1 or not matches[0].transport_id:
             raise ConnectionError
         return matches[0].transport_id
@@ -983,7 +1027,7 @@ class SessionADB:
 
     def _run(self, *args, timeout=30):
         return subprocess.run(
-            [self.manager._adb_path, "-s", self.serial, *args],
+            [self.manager._adb_path, *self._server_args, "-s", self.serial, *args],
             capture_output=True,
             timeout=timeout,
             check=False,

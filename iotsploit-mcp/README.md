@@ -128,7 +128,8 @@ prompt and contact Django directly.
 ```sh
 poetry run python -m iotsploit_mcp.remote_login ssh HOST USER
 poetry run python -m iotsploit_mcp.remote_login ssh HOST USER --key KEY_FILE
-poetry run python -m iotsploit_mcp.remote_login adb USB_SERIAL
+poetry run python -m iotsploit_mcp.remote_login adb DEVICE_SERIAL
+poetry run python -m iotsploit_mcp.remote_login adb DEVICE_SERIAL --host ADB_HOST --port ADB_PORT
 ```
 
 - SSH uses the existing login directory. It checks user known hosts, then
@@ -136,11 +137,12 @@ poetry run python -m iotsploit_mcp.remote_login adb USB_SERIAL
   Verify the first connection on a trusted network or preload the host key.
   A changed key blocks login. The login probes SFTP and runs `pwd` to check
   exec availability. No remote directory or service is installed.
-- Android accepts an authorized USB or TCP/IP ADB transport (e.g.
-  `192.168.78.166:5555`) with shell UID 2000. Text `remote_read`/`remote_write`
-  use single filenames in `/sdcard/Download`; binary `remote_pull`/`remote_push`
-  support both relative and absolute paths. A changed transport ID or unexpected
-  privilege invalidates the session.
+- Android accepts an authorized USB, TCP/IP (e.g. `192.168.78.166:5555`), or
+  remote ADB server (`--host`/`--port`) transport with shell UID 2000. Text
+  `remote_read`/`remote_write` use single filenames in `/sdcard/Download`;
+  binary `remote_pull`/`remote_push` support both relative and absolute paths.
+  A changed transport ID, unreachable server, or unexpected privilege
+  invalidates the session.
 - Give the trusted local client the single-use ticket within 60 seconds.
   Call `remote_open(ticket)` and use the returned `session_id` as `sid`.
   Treat both as bearer secrets. A session closes after 15 idle minutes,

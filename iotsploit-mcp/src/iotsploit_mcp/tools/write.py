@@ -452,7 +452,7 @@ def register_write_tools(
         transport: str,
         host: Optional[str] = None,
         user: Optional[str] = None,
-        port: int = 22,
+        port: Optional[int] = None,
         password: Optional[str] = None,
         key_path: Optional[str] = None,
         passphrase: Optional[str] = None,
@@ -462,7 +462,9 @@ def register_write_tools(
 
         For SSH: pass host, user, optional port (default 22), and either key_path
         (a private key file on the rig, preferred) or password.
-        For ADB: pass serial (authorized USB or TCP/IP device serial, e.g. 192.168.78.166:5555).
+        For ADB: pass serial (authorized local USB serial, direct TCP/IP serial
+        like 192.168.78.166:5555, or a serial on a remote ADB server).
+        Optionally pass host and/or port for a remote ADB server (adb -H/-P).
         Returns {session_id, caps} on success.
         """
 
@@ -474,7 +476,7 @@ def register_write_tools(
                     return {"status": "error", "error": "invalid_input"}
                 payload["host"] = host
                 payload["user"] = user
-                payload["port"] = port
+                payload["port"] = 22 if port is None else port
                 if key_path:
                     try:
                         payload["key"] = Path(key_path).expanduser().read_text(encoding="utf-8")
@@ -489,6 +491,10 @@ def register_write_tools(
                 if not serial:
                     return {"status": "error", "error": "invalid_input"}
                 payload["serial"] = serial
+                if host is not None:
+                    payload["host"] = host
+                if port is not None:
+                    payload["port"] = port
             else:
                 return {"status": "error", "error": "invalid_input"}
 

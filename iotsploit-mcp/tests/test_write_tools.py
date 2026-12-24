@@ -640,3 +640,20 @@ def test_remote_login_opens_ssh_and_adb_sessions(tmp_path):
         ("login", {"transport": "adb", "serial": "USB01"}),
         ("open", {"ticket": "tkt-1"}),
     ]
+
+    remote_adb_client = RemoteClient()
+    res = _payload(
+        call(
+            remote_adb_client,
+            "remote_login",
+            transport="adb",
+            serial="58434cd2",
+            host="192.168.1.1",
+            port=5555,
+        )
+    )
+    assert res["session_id"] == "sid-1"
+    assert remote_adb_client.remote_calls == [
+        ("login", {"transport": "adb", "serial": "58434cd2", "host": "192.168.1.1", "port": 5555}),
+        ("open", {"ticket": "tkt-1"}),
+    ]
