@@ -69,7 +69,7 @@ def call(client: FakeClient, tool: str, **kwargs) -> Any:
     return asyncio.run(mcp.call_tool(tool, kwargs))
 
 
-def test_the_write_surface_is_exactly_these_eleven(monkeypatch):
+def test_the_write_surface_is_exactly_these_eleven():
     """Deletion is absent on purpose. It is the one that is not recoverable."""
     assert set(tools(FakeClient())) == {
         "create_target",
@@ -83,6 +83,13 @@ def test_the_write_surface_is_exactly_these_eleven(monkeypatch):
         "execute_device_command",
         "set_driver_enabled",
         "record_observations",
+        "remote_login",
+        "remote_open",
+        "remote_close",
+        "remote_write",
+        "remote_exec",
+        "remote_pull",
+        "remote_push",
     }
 
 
@@ -562,3 +569,74 @@ def test_answer_plugin_input_returns_error_payload_on_backend_error_or_500(exc, 
 
     assert body["status"] == "error"
     assert body["error"]["code"] == expected_code
+
+
+def test_remote_tools_hide_login_credentials():
+    registered = tools(FakeClient())
+    assert {name for name in registered if name.startswith("remote_")} == {
+        "remote_login", "remote_open", "remote_write", "remote_close", "remote_exec", "remote_pull", "remote_push"
+    }
+    assert set(registered["remote_open"].inputSchema["properties"]) == {"ticket"}
+
+
+def test_remote_pull_and_push_forward_payloads():
+    class RemoteClient(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.remote_calls: list[tuple[str, dict[str, Any]]] = []
+
+        def remote(self, action: str, **payload: Any) -> dict[str, Any]:
+            self.remote_calls.append((action, payload))
+            return {"status": "ok", "direction": action, "size_bytes": 4, "sha256": "abcd"}
+
+    rc = RemoteClient()
+    pull_res = _payload(call(rc, "remote_pull", sid="s1", remote_path="/tmp/a.bin", local_path="/tmp/out.bin"))
+    push_res = _payload(call(rc, "remote_push", sid="s1", remote_path="/data/local/tmp/b.bin", file_path="remote_transfers/x.bin"))
+    assert pull_res["status"] == "ok"
+    assert push_res["status"] == "ok"
+    assert rc.remote_calls == [
+        ("pull", {"sid": "s1", "remote_path": "/tmp/a.bin", "local_path": "/tmp/out.bin"}),
+        ("push", {"sid": "s1", "remote_path": "/data/local/tmp/b.bin", "file_path": "remote_transfers/x.bin"}),
+    ]
+
+
+def test_remote_login_opens_ssh_and_adb_sessions(tmp_path):
+    class RemoteClient(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.remote_calls: list[tuple[str, dict[str, Any]]] = []
+
+        def remote(self, action: str, **payload: Any) -> dict[str, Any]:
+            self.remote_calls.append((action, payload))
+            if action == "login":
+                return {"status": "ok", "ticket": "tkt-1"}
+            return {"status": "ok", "session_id": "sid-1", "caps": {"files": True, "exec": True}, "commands": ["pwd"]}
+
+    key_file = tmp_path / "id_test"
+    key_file.write_text("PRIVATE-KEY-DATA", encoding="utf-8")
+
+    ssh_client = RemoteClient()
+    res = _payload(
+        call(
+            ssh_client,
+            "remote_login",
+            transport="ssh",
+            host="10.8.0.3",
+            user="tkxb",
+            port=2222,
+            key_path=str(key_file),
+        )
+    )
+    assert res["session_id"] == "sid-1"
+    assert ssh_client.remote_calls == [
+        ("login", {"transport": "ssh", "host": "10.8.0.3", "user": "tkxb", "port": 2222, "key": "PRIVATE-KEY-DATA", "passphrase": None}),
+        ("open", {"ticket": "tkt-1"}),
+    ]
+
+    adb_client = RemoteClient()
+    res = _payload(call(adb_client, "remote_login", transport="adb", serial="USB01"))
+    assert res["session_id"] == "sid-1"
+    assert adb_client.remote_calls == [
+        ("login", {"transport": "adb", "serial": "USB01"}),
+        ("open", {"ticket": "tkt-1"}),
+    ]

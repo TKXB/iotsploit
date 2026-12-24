@@ -19,6 +19,7 @@ finding is durable without being able to pass for a plugin's measurement.
 
 import json
 import os
+from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import quote
 
@@ -445,3 +446,111 @@ def register_write_tools(
             )
 
         return _call("record_observations", run)
+
+    @mcp.tool()
+    def remote_login(
+        transport: str,
+        host: Optional[str] = None,
+        user: Optional[str] = None,
+        port: int = 22,
+        password: Optional[str] = None,
+        key_path: Optional[str] = None,
+        passphrase: Optional[str] = None,
+        serial: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Log in to an SSH or ADB target and open a session directly.
+
+        For SSH: pass host, user, optional port (default 22), and either key_path
+        (a private key file on the rig, preferred) or password.
+        For ADB: pass serial (authorized USB or TCP/IP device serial, e.g. 192.168.78.166:5555).
+        Returns {session_id, caps} on success.
+        """
+
+        def run() -> dict[str, Any]:
+            http = client()
+            payload: dict[str, Any] = {"transport": transport}
+            if transport == "ssh":
+                if not host or not user:
+                    return {"status": "error", "error": "invalid_input"}
+                payload["host"] = host
+                payload["user"] = user
+                payload["port"] = port
+                if key_path:
+                    try:
+                        payload["key"] = Path(key_path).expanduser().read_text(encoding="utf-8")
+                    except OSError:
+                        return {"status": "error", "error": "missing"}
+                    payload["passphrase"] = passphrase or None
+                elif password is not None:
+                    payload["password"] = password
+                else:
+                    return {"status": "error", "error": "invalid_input"}
+            elif transport == "adb":
+                if not serial:
+                    return {"status": "error", "error": "invalid_input"}
+                payload["serial"] = serial
+            else:
+                return {"status": "error", "error": "invalid_input"}
+
+            login_result = http.remote("login", **payload)
+            if "ticket" not in login_result:
+                return login_result
+            return http.remote("open", ticket=login_result["ticket"])
+
+        return _call("remote_login", run)
+
+    @mcp.tool()
+    def remote_open(ticket: str) -> dict[str, Any]:
+        """Exchange a single-use ticket from the rig for a session. Never send SSH credentials here."""
+        return _call("remote_open", lambda: client().remote("open", ticket=ticket))
+
+    @mcp.tool()
+    def remote_close(sid: str) -> dict[str, Any]:
+        """Close one connection session."""
+        return _call("remote_close", lambda: client().remote("close", sid=sid))
+
+    @mcp.tool()
+    def remote_write(sid: str, path: str, text: str, base_sha: Optional[str] = None) -> dict[str, Any]:
+        """Save UTF-8 data (.txt, .json, .md, .csv, .log). Pass the read sha256 to detect changes."""
+        return _call("remote_write", lambda: client().remote("write", sid=sid, path=path, text=text, base_sha=base_sha))
+
+    @mcp.tool()
+    def remote_exec(sid: str, cmd: str, timeout: int = 30) -> dict[str, Any]:
+        """Run a shell command on the connected target. Timeout is 1–30 seconds."""
+        return _call("remote_exec", lambda: client().remote("exec", sid=sid, cmd=cmd, timeout=timeout))
+
+    @mcp.tool()
+    def remote_pull(
+        sid: str,
+        remote_path: str,
+        local_path: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Pull an arbitrary or binary file from an active SSH or ADB session to the local host.
+
+        Saves the file to Django's managed uploads/remote_transfers/ area (returning
+        host_path, file_path, download_url, size_bytes, and sha256) and optionally
+        copies it to local_path on the rig.
+        """
+        payload: dict[str, Any] = {"sid": sid, "remote_path": remote_path}
+        if local_path is not None:
+            payload["local_path"] = local_path
+        return _call("remote_pull", lambda: client().remote("pull", **payload))
+
+    @mcp.tool()
+    def remote_push(
+        sid: str,
+        remote_path: str,
+        local_path: Optional[str] = None,
+        file_path: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Push an arbitrary or binary file from the host to an active SSH or ADB session.
+
+        Supply either local_path (a file path on the rig) or file_path (a relative
+        path from Django's managed uploads area). Returns size_bytes and sha256.
+        """
+        payload: dict[str, Any] = {"sid": sid, "remote_path": remote_path}
+        if local_path is not None:
+            payload["local_path"] = local_path
+        if file_path is not None:
+            payload["file_path"] = file_path
+        return _call("remote_push", lambda: client().remote("push", **payload))

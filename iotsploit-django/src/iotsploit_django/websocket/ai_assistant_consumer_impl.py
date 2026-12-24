@@ -1,5 +1,6 @@
 """Thin assistant socket adapter. Execution outlives individual connections."""
 
+import asyncio
 import uuid
 import json
 
@@ -10,6 +11,7 @@ from iotsploit_django.agent_runtime import store
 from iotsploit_django.agent_runtime.agents import MINIMUM
 from iotsploit_django.agent_runtime.errors import BACKEND_UNREACHABLE, AssistantError
 from iotsploit_django.agent_runtime.runtime import runtime
+from iotsploit_django.view_handlers.remote_session_views import execute_remote_action, list_active_sessions
 
 
 class AIAssistantConsumer(AsyncJsonWebsocketConsumer):
@@ -24,22 +26,35 @@ class AIAssistantConsumer(AsyncJsonWebsocketConsumer):
         await self.accept()
         await self.send_json(await runtime.discover())
         await self.send_sessions()
+        await self.send_remote_sessions()
 
     async def disconnect(self, close_code):
         self.unsubscribe()
 
     def unsubscribe(self):
         if getattr(self, "selected", None):
-            runtime.listeners.get(self.selected, set()).discard(self.send_json)
+            runtime.listeners.get(self.selected, set()).discard(self._on_runtime_event)
 
     async def send_sessions(self):
         await self.send_json({"type": "sessions", "sessions": await store.sessions(self.client_key)})
+
+    async def send_remote_sessions(self):
+        await self.send_json({"type": "remote.sessions", "sessions": list_active_sessions()})
+
+    async def _on_runtime_event(self, event):
+        await self.send_json(event)
+        kind = event.get("type")
+        if kind == "turn.done" or (
+            kind in {"tool.result", "tool.error"}
+            and event.get("name") in {"remote_login", "remote_open", "remote_close", "remote_pull", "remote_push"}
+        ):
+            await self.send_remote_sessions()
 
     async def select(self, session_id, after=0):
         session = await store.load(self.client_key, session_id)
         self.unsubscribe()
         self.selected = str(session.id)
-        runtime.listeners.setdefault(self.selected, set()).add(self.send_json)
+        runtime.listeners.setdefault(self.selected, set()).add(self._on_runtime_event)
         last = await store.last_event(session.id)
         if (
             last
@@ -109,6 +124,73 @@ class AIAssistantConsumer(AsyncJsonWebsocketConsumer):
                     await runtime.cancel(session.id)
                 else:
                     await runtime.start(session, data)
+            elif kind == "remote.sessions":
+                await self.send_remote_sessions()
+            elif kind == "remote.list":
+                sid = data.get("sid")
+                path = data.get("path", ".")
+                request_id = data.get("request_id")
+                result = await asyncio.to_thread(
+                    execute_remote_action,
+                    "list",
+                    {"sid": sid, "path": path, "detail": True},
+                )
+                await self.send_json(
+                    {
+                        "type": "remote.list.result",
+                        "request_id": request_id,
+                        "sid": sid,
+                        "path": path,
+                        **result,
+                    }
+                )
+                if result.get("error") in {"invalid_session", "disconnected"}:
+                    await self.send_remote_sessions()
+            elif kind == "remote.pull":
+                sid = data.get("sid")
+                remote_path = data.get("remote_path")
+                request_id = data.get("request_id")
+                result = await asyncio.to_thread(
+                    execute_remote_action,
+                    "pull",
+                    {"sid": sid, "remote_path": remote_path},
+                )
+                await self.send_json(
+                    {
+                        "type": "remote.transfer.result",
+                        "request_id": request_id,
+                        "sid": sid,
+                        "direction": "pull",
+                        "remote_path": remote_path,
+                        **result,
+                    }
+                )
+                await self.send_remote_sessions()
+            elif kind == "remote.push":
+                sid = data.get("sid")
+                remote_path = data.get("remote_path")
+                file_path = data.get("file_path")
+                filename = data.get("filename")
+                request_id = data.get("request_id")
+                payload = {"sid": sid, "remote_path": remote_path, "file_path": file_path}
+                if filename:
+                    payload["filename"] = filename
+                result = await asyncio.to_thread(execute_remote_action, "push", payload)
+                await self.send_json(
+                    {
+                        "type": "remote.transfer.result",
+                        "request_id": request_id,
+                        "sid": sid,
+                        "direction": "push",
+                        "remote_path": remote_path,
+                        **result,
+                    }
+                )
+                await self.send_remote_sessions()
+            elif kind == "remote.close":
+                sid = data.get("sid")
+                await asyncio.to_thread(execute_remote_action, "close", {"sid": sid})
+                await self.send_remote_sessions()
             else:
                 raise ValueError("Unknown assistant command")
         except (ValueError, TypeError, KeyError, ObjectDoesNotExist) as exc:

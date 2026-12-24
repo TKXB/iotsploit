@@ -188,3 +188,31 @@ class DjangoHttpClient:
                 code=ERROR_PLUGIN_FAILED,
             )
         return payload
+
+    def remote(self, action: str, **payload: Any) -> dict[str, Any]:
+        """Do not forward session credentials via proxies, redirects or nonlocal endpoints."""
+        from urllib.parse import urlsplit
+
+        url = urlsplit(self.config.base_url)
+        if (
+            url.scheme != "http"
+            or url.hostname not in ("127.0.0.1", "::1")
+            or url.username
+            or url.password
+            or url.path
+            or url.query
+            or url.fragment
+        ):
+            raise ValueError("Remote sessions require a literal loopback Django URL")
+        read_timeout = 180 if action in ("pull", "push") else 60
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.post(
+                self.url(f"/api/remote/{action}/"),
+                json=payload,
+                allow_redirects=False,
+                timeout=(3, read_timeout),
+            )
+        if response.status_code != 200:
+            raise DjangoHttpError("Remote request refused", status_code=response.status_code)
+        return response.json()
