@@ -1085,9 +1085,13 @@ def test_runtime_emits_typed_error_codes_for_all_paths(monkeypatch, caplog):
     err = _run_with_side_effect(side_effect=errors.AssistantError(errors.BACKEND_UNREACHABLE, "MCP server offline"))
     assert err == {"code": "BackendUnreachable", "message": "MCP server offline"}
 
-    # BackendTimeout
+    # BackendTimeout (idle watchdog)
+    err = _run_with_side_effect(side_effect=runtime_module._TurnIdleTimeoutError(300.0))
+    assert err == {"code": "BackendTimeout", "message": "Turn timed out after 5 minutes without activity."}
+
+    # BackendTimeout (raw asyncio.TimeoutError from an inner call)
     err = _run_with_side_effect(side_effect=asyncio.TimeoutError())
-    assert err == {"code": "BackendTimeout", "message": "Turn timed out after 5 minutes."}
+    assert err == {"code": "BackendTimeout", "message": "Turn timed out."}
 
     # PluginFailed (quick action failure)
     err = _run_with_side_effect(action="list_plugins", side_effect=RuntimeError("plugin crashed"))
@@ -1170,5 +1174,247 @@ def test_quick_action_response_formats_typed_mcp_error():
     formatted = runtime_module._format_quick_action_response("list_plugins", output)
     assert "`BackendTimeout`" in formatted
     assert "timed out after 5.0s" in formatted
+
+
+def test_idle_timeout_env_parsing(monkeypatch):
+    monkeypatch.delenv(runtime_module.IDLE_TIMEOUT_ENV_VAR, raising=False)
+    assert runtime_module.idle_timeout_seconds() == runtime_module.DEFAULT_IDLE_TIMEOUT_S
+
+    monkeypatch.setenv(runtime_module.IDLE_TIMEOUT_ENV_VAR, "120")
+    assert runtime_module.idle_timeout_seconds() == 120.0
+
+    monkeypatch.setenv(runtime_module.IDLE_TIMEOUT_ENV_VAR, "0")
+    assert runtime_module.idle_timeout_seconds() is None
+
+    monkeypatch.setenv(runtime_module.IDLE_TIMEOUT_ENV_VAR, "-5")
+    assert runtime_module.idle_timeout_seconds() is None
+
+    for bad in ("abc", "nan", "inf"):
+        monkeypatch.setenv(runtime_module.IDLE_TIMEOUT_ENV_VAR, bad)
+        assert runtime_module.idle_timeout_seconds() == runtime_module.DEFAULT_IDLE_TIMEOUT_S
+
+
+def test_idle_timeout_allows_long_active_turn(monkeypatch):
+    monkeypatch.setenv(runtime_module.IDLE_TIMEOUT_ENV_VAR, "0.08")
+    runtime = runtime_module.AssistantRuntime()
+    session = SimpleNamespace(
+        id=uuid.uuid4(),
+        mode="api",
+        engine="",
+        binary_path="",
+        title="New conversation",
+        history=[],
+        native_session_id="",
+        config_id=1,
+    )
+    emitted = []
+
+    async def record(sid, tid, kind, payload):
+        emitted.append((kind, payload))
+        return {"type": kind, **payload}
+
+    async def slow_active_api_turn(sess, cfg, emit):
+        for i in range(5):
+            await asyncio.sleep(0.03)
+            await emit("text.delta", {"text": f"part-{i} "})
+
+    monkeypatch.setattr(store, "append", AsyncMock(side_effect=record))
+    monkeypatch.setattr(store, "save_context", AsyncMock())
+    monkeypatch.setattr(store, "record_usage", AsyncMock())
+    monkeypatch.setattr(
+        store,
+        "config",
+        AsyncMock(return_value=SimpleNamespace(id=1, provider="openai", model_name="gpt-4o", api_url="http://x", extra_config={})),
+    )
+    monkeypatch.setattr(runtime_module, "api_turn", slow_active_api_turn)
+
+    asyncio.run(runtime._run(session, str(uuid.uuid4()), "long stream", None))
+
+    kinds = [kind for kind, _ in emitted]
+    assert kinds[-1] == "turn.done"
+    assert "turn.error" not in kinds
+    assert sum(1 for k in kinds if k == "text.delta") == 5
+    assert not runtime.active
+
+
+def test_idle_timeout_allows_cli_turn_with_non_text_stdout_activity(tmp_path, monkeypatch):
+    monkeypatch.setenv("IOTSPLOIT_ASSISTANT_STATE_DIR", str(tmp_path / "sessions"))
+    monkeypatch.setenv(runtime_module.IDLE_TIMEOUT_ENV_VAR, "0.08")
+    runtime = runtime_module.AssistantRuntime()
+    session = SimpleNamespace(
+        id=uuid.uuid4(),
+        mode="local",
+        engine="claude",
+        binary_path="/bin/claude",
+        title="New conversation",
+        history=[],
+        native_session_id="",
+        config_id=None,
+    )
+    emitted = []
+
+    async def record(sid, tid, kind, payload):
+        emitted.append((kind, payload))
+        return {"type": kind, **payload}
+
+    async def active_stdout():
+        yield json.dumps({"type": "system", "subtype": "init", "mcp_servers": [{"name": "iotsploit", "status": "connected"}], "tools": [], "plugins": []}).encode() + b"\n"
+        for _ in range(5):
+            await asyncio.sleep(0.03)
+            yield json.dumps({"type": "stream_event", "event": {"type": "ping"}}).encode() + b"\n"
+        yield json.dumps({"type": "stream_event", "event": {"delta": {"type": "text_delta", "text": "Finished."}}}).encode() + b"\n"
+        yield json.dumps({"type": "result", "is_error": False}).encode() + b"\n"
+
+    process = SimpleNamespace(
+        stdin=Mock(write=Mock(), drain=AsyncMock(), close=Mock()),
+        stdout=active_stdout(),
+        stderr=SimpleNamespace(read=AsyncMock(return_value=b"")),
+        wait=AsyncMock(),
+        returncode=0,
+    )
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    monkeypatch.setattr(store, "append", AsyncMock(side_effect=record))
+    monkeypatch.setattr(store, "save_context", AsyncMock())
+
+    asyncio.run(runtime._run(session, str(uuid.uuid4()), "inspect target", None))
+
+    kinds = [kind for kind, _ in emitted]
+    assert kinds[-1] == "turn.done"
+    assert ("text.delta", {"text": "Finished."}) in emitted
+
+
+def test_idle_timeout_cancels_stalled_cli_turn_and_terminates_process(tmp_path, monkeypatch):
+    monkeypatch.setenv("IOTSPLOIT_ASSISTANT_STATE_DIR", str(tmp_path / "sessions"))
+    monkeypatch.setenv(runtime_module.IDLE_TIMEOUT_ENV_VAR, "0.05")
+    runtime = runtime_module.AssistantRuntime()
+    session = SimpleNamespace(
+        id=uuid.uuid4(),
+        mode="local",
+        engine="claude",
+        binary_path="/bin/claude",
+        title="New conversation",
+        history=[],
+        native_session_id="",
+        config_id=None,
+    )
+    emitted = []
+    terminated = []
+
+    async def record(sid, tid, kind, payload):
+        emitted.append((kind, payload))
+        return {"type": kind, **payload}
+
+    async def stalled_stdout():
+        await asyncio.Event().wait()
+        yield b""
+
+    async def fake_terminate(proc):
+        terminated.append(proc)
+
+    process = SimpleNamespace(
+        stdin=Mock(write=Mock(), drain=AsyncMock(), close=Mock()),
+        stdout=stalled_stdout(),
+        stderr=SimpleNamespace(read=AsyncMock(return_value=b"")),
+        wait=AsyncMock(),
+        returncode=None,
+    )
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    monkeypatch.setattr(agents, "terminate", fake_terminate)
+    monkeypatch.setattr(store, "append", AsyncMock(side_effect=record))
+    monkeypatch.setattr(store, "save_context", AsyncMock())
+
+    asyncio.run(runtime._run(session, str(uuid.uuid4()), "hang forever", None))
+
+    errors_emitted = [payload for kind, payload in emitted if kind == "turn.error"]
+    assert len(errors_emitted) == 1
+    assert errors_emitted[0]["code"] == "BackendTimeout"
+    assert "without activity" in errors_emitted[0]["message"]
+    assert terminated == [process]
+    assert not runtime.active
+
+
+def test_idle_timeout_disabled_allows_silent_wait(monkeypatch):
+    monkeypatch.setenv(runtime_module.IDLE_TIMEOUT_ENV_VAR, "0")
+    runtime = runtime_module.AssistantRuntime()
+    session = SimpleNamespace(
+        id=uuid.uuid4(),
+        mode="api",
+        engine="",
+        binary_path="",
+        title="New conversation",
+        history=[],
+        native_session_id="",
+        config_id=1,
+    )
+    emitted = []
+
+    async def record(sid, tid, kind, payload):
+        emitted.append((kind, payload))
+        return {"type": kind, **payload}
+
+    async def quiet_api_turn(sess, cfg, emit):
+        await asyncio.sleep(0.05)
+        await emit("text.delta", {"text": "done"})
+
+    monkeypatch.setattr(store, "append", AsyncMock(side_effect=record))
+    monkeypatch.setattr(store, "save_context", AsyncMock())
+    monkeypatch.setattr(store, "record_usage", AsyncMock())
+    monkeypatch.setattr(
+        store,
+        "config",
+        AsyncMock(return_value=SimpleNamespace(id=1, provider="openai", model_name="gpt-4o", api_url="http://x", extra_config={})),
+    )
+    monkeypatch.setattr(runtime_module, "api_turn", quiet_api_turn)
+
+    asyncio.run(runtime._run(session, str(uuid.uuid4()), "quiet turn", None))
+
+    assert [kind for kind, _ in emitted][-1] == "turn.done"
+
+
+def test_anthropic_stream_aiter_touches_activity_on_non_text_events(monkeypatch):
+    monkeypatch.setattr(providers, "_open_mcp_session", _fake_mcp_session(tools=[]))
+
+    class IterableStream:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def __aiter__(self):
+            yield SimpleNamespace(type="message_start")
+            yield SimpleNamespace(type="content_block_delta", delta=SimpleNamespace(type="input_json_delta", partial_json="{}"))
+            yield SimpleNamespace(type="content_block_delta", delta=SimpleNamespace(type="text_delta", text="Hello"))
+
+        async def get_final_message(self):
+            return SimpleNamespace(stop_reason="end_turn", content=[])
+
+    class Client:
+        messages = SimpleNamespace(stream=Mock(return_value=IterableStream()))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(AsyncAnthropic=lambda **kwargs: Client()))
+    session = SimpleNamespace(history=[{"role": "user", "content": "Hi"}])
+    config = SimpleNamespace(
+        provider="anthropic",
+        model_name="claude",
+        api_url="https://example.test",
+        extra_config={},
+        get_api_key=lambda: "key",
+    )
+    emit = AsyncMock()
+    touches = []
+
+    asyncio.run(providers.api_turn(session, config, emit, on_activity=lambda: touches.append(1)))
+
+    assert len(touches) == 3
+    emit.assert_awaited_once_with("text.delta", {"text": "Hello"})
 
 

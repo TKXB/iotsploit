@@ -78,8 +78,18 @@ async def run_quick_action(name, url, emit, call_id):
     return output
 
 
-async def api_turn(session, config, emit):
+def _activity_hook(emit, on_activity=None):
+    if on_activity is not None:
+        return on_activity
+    try:
+        return vars(emit).get("touch")
+    except TypeError:
+        return None
+
+
+async def api_turn(session, config, emit, *, on_activity=None):
     """Persist dialogue after a successful turn, including text from older histories."""
+    touch = _activity_hook(emit, on_activity)
     history = []
     for message in session.history:
         if message["role"] not in {"user", "assistant"}:
@@ -126,9 +136,24 @@ async def api_turn(session, config, emit):
                         if anthropic_tools:
                             kwargs["tools"] = anthropic_tools
                         async with client.messages.stream(**kwargs) as stream:
-                            async for text in stream.text_stream:
-                                content += text
-                                await emit("text.delta", {"text": text})
+                            if hasattr(stream, "__aiter__"):
+                                async for event in stream:
+                                    if touch:
+                                        touch()
+                                    if (
+                                        getattr(event, "type", None) == "content_block_delta"
+                                        and getattr(getattr(event, "delta", None), "type", None) == "text_delta"
+                                    ):
+                                        text = getattr(event.delta, "text", None)
+                                        if text:
+                                            content += text
+                                            await emit("text.delta", {"text": text})
+                            else:
+                                async for text in stream.text_stream:
+                                    if touch:
+                                        touch()
+                                    content += text
+                                    await emit("text.delta", {"text": text})
                             response = await stream.get_final_message()
                         if response.stop_reason == "tool_use":
                             blocks = list(getattr(response, "content", []) or [])
@@ -209,6 +234,8 @@ async def api_turn(session, config, emit):
                         round_text = ""
                         tool_calls_by_index = {}
                         async for chunk in stream:
+                            if touch:
+                                touch()
                             if not chunk.choices:
                                 continue
                             choice = chunk.choices[0]
