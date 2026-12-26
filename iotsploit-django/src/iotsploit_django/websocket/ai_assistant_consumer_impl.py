@@ -1,8 +1,9 @@
 """Thin assistant socket adapter. Execution outlives individual connections."""
 
 import asyncio
-import uuid
 import json
+import logging
+import uuid
 
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
 from django.core.exceptions import ObjectDoesNotExist
@@ -12,6 +13,8 @@ from iotsploit_django.agent_runtime.agents import MINIMUM
 from iotsploit_django.agent_runtime.errors import BACKEND_UNREACHABLE, AssistantError
 from iotsploit_django.agent_runtime.runtime import runtime
 from iotsploit_django.view_handlers.remote_session_views import execute_remote_action, list_active_sessions
+
+logger = logging.getLogger(__name__)
 
 
 class AIAssistantConsumer(AsyncJsonWebsocketConsumer):
@@ -23,6 +26,7 @@ class AIAssistantConsumer(AsyncJsonWebsocketConsumer):
             await self.close(code=4400)
             return
         self.selected = None
+        self._remote_tasks = set()
         await self.accept()
         await self.send_json(await runtime.discover())
         await self.send_sessions()
@@ -30,6 +34,97 @@ class AIAssistantConsumer(AsyncJsonWebsocketConsumer):
 
     async def disconnect(self, close_code):
         self.unsubscribe()
+        for task in tuple(getattr(self, "_remote_tasks", ())):
+            task.cancel()
+
+    def _spawn_remote_task(self, coro):
+        tasks = getattr(self, "_remote_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._remote_tasks = tasks
+        task = asyncio.create_task(coro)
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+        return task
+
+    async def _send_safe(self, payload):
+        try:
+            await self.send_json(payload)
+        except (OSError, RuntimeError):
+            return False
+        return True
+
+    async def _run_remote_list(self, data):
+        sid = data.get("sid")
+        path = data.get("path", ".")
+        request_id = data.get("request_id")
+        try:
+            result = await asyncio.to_thread(
+                execute_remote_action,
+                "list",
+                {"sid": sid, "path": path, "detail": True},
+            )
+            if not isinstance(result, dict):
+                result = {"status": "error", "error": "transport_error"}
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("remote.list failed (sid=%s path=%s)", sid, path)
+            result = {"status": "error", "error": "transport_error"}
+        if not await self._send_safe(
+            {
+                "type": "remote.list.result",
+                "request_id": request_id,
+                "sid": sid,
+                "path": path,
+                **result,
+            }
+        ):
+            return
+        if result.get("error") in {"invalid_session", "disconnected"}:
+            await self._send_safe({"type": "remote.sessions", "sessions": list_active_sessions()})
+
+    async def _run_remote_transfer(self, direction, data):
+        sid = data.get("sid")
+        remote_path = data.get("remote_path")
+        request_id = data.get("request_id")
+        payload = {"sid": sid, "remote_path": remote_path}
+        if direction == "push":
+            payload["file_path"] = data.get("file_path")
+            filename = data.get("filename")
+            if filename:
+                payload["filename"] = filename
+        try:
+            result = await asyncio.to_thread(execute_remote_action, direction, payload)
+            if not isinstance(result, dict):
+                result = {"status": "error", "error": "transport_error"}
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("remote.%s failed (sid=%s remote_path=%s)", direction, sid, remote_path)
+            result = {"status": "error", "error": "transport_error"}
+        if not await self._send_safe(
+            {
+                "type": "remote.transfer.result",
+                "request_id": request_id,
+                "sid": sid,
+                "direction": direction,
+                "remote_path": remote_path,
+                **result,
+            }
+        ):
+            return
+        await self._send_safe({"type": "remote.sessions", "sessions": list_active_sessions()})
+
+    async def _run_remote_close(self, data):
+        sid = data.get("sid")
+        try:
+            await asyncio.to_thread(execute_remote_action, "close", {"sid": sid})
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("remote.close failed (sid=%s)", sid)
+        await self._send_safe({"type": "remote.sessions", "sessions": list_active_sessions()})
 
     def unsubscribe(self):
         if getattr(self, "selected", None):
@@ -127,70 +222,13 @@ class AIAssistantConsumer(AsyncJsonWebsocketConsumer):
             elif kind == "remote.sessions":
                 await self.send_remote_sessions()
             elif kind == "remote.list":
-                sid = data.get("sid")
-                path = data.get("path", ".")
-                request_id = data.get("request_id")
-                result = await asyncio.to_thread(
-                    execute_remote_action,
-                    "list",
-                    {"sid": sid, "path": path, "detail": True},
-                )
-                await self.send_json(
-                    {
-                        "type": "remote.list.result",
-                        "request_id": request_id,
-                        "sid": sid,
-                        "path": path,
-                        **result,
-                    }
-                )
-                if result.get("error") in {"invalid_session", "disconnected"}:
-                    await self.send_remote_sessions()
+                self._spawn_remote_task(self._run_remote_list(data))
             elif kind == "remote.pull":
-                sid = data.get("sid")
-                remote_path = data.get("remote_path")
-                request_id = data.get("request_id")
-                result = await asyncio.to_thread(
-                    execute_remote_action,
-                    "pull",
-                    {"sid": sid, "remote_path": remote_path},
-                )
-                await self.send_json(
-                    {
-                        "type": "remote.transfer.result",
-                        "request_id": request_id,
-                        "sid": sid,
-                        "direction": "pull",
-                        "remote_path": remote_path,
-                        **result,
-                    }
-                )
-                await self.send_remote_sessions()
+                self._spawn_remote_task(self._run_remote_transfer("pull", data))
             elif kind == "remote.push":
-                sid = data.get("sid")
-                remote_path = data.get("remote_path")
-                file_path = data.get("file_path")
-                filename = data.get("filename")
-                request_id = data.get("request_id")
-                payload = {"sid": sid, "remote_path": remote_path, "file_path": file_path}
-                if filename:
-                    payload["filename"] = filename
-                result = await asyncio.to_thread(execute_remote_action, "push", payload)
-                await self.send_json(
-                    {
-                        "type": "remote.transfer.result",
-                        "request_id": request_id,
-                        "sid": sid,
-                        "direction": "push",
-                        "remote_path": remote_path,
-                        **result,
-                    }
-                )
-                await self.send_remote_sessions()
+                self._spawn_remote_task(self._run_remote_transfer("push", data))
             elif kind == "remote.close":
-                sid = data.get("sid")
-                await asyncio.to_thread(execute_remote_action, "close", {"sid": sid})
-                await self.send_remote_sessions()
+                self._spawn_remote_task(self._run_remote_close(data))
             else:
                 raise ValueError("Unknown assistant command")
         except (ValueError, TypeError, KeyError, ObjectDoesNotExist) as exc:
