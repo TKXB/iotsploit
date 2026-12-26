@@ -13,14 +13,13 @@ import subprocess
 import threading
 import time
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from .execution_backend import ExecutionResult, get_execution_backend_manager
-from .execution_queue import get_execution_queue
 
 logger = logging.getLogger(__name__)
 
@@ -590,7 +589,6 @@ class ToolManager:
         self.validator = ToolValidator(self.path_resolver)
         self.executor = ToolExecutor(self.registry, self.validator)
         self.backend_manager = get_execution_backend_manager()
-        self.queue_manager = get_execution_queue()
         # Maps tool_name -> {owner_key -> {"display", "namespace", "platforms"}}
         self._derived_owners: Dict[str, Dict[str, Dict[str, Any]]] = {}
         # Tools registered directly without an owner (retained across syncs)
@@ -1183,7 +1181,16 @@ class ToolManager:
             },
             "recommendations": status.recommendations,
             "backend_status": self.backend_manager.get_status(),
-            "queue_status": asdict(self.queue_manager.get_stats()),
+            "queue_status": {
+                "total_tasks": 0,
+                "pending_tasks": 0,
+                "running_tasks": 0,
+                "completed_tasks": 0,
+                "failed_tasks": 0,
+                "cancelled_tasks": 0,
+                "average_execution_time": 0.0,
+                "queue_size": 0,
+            },
         }
 
     def _get_timestamp(self) -> str:
@@ -1234,11 +1241,7 @@ class ToolManager:
     # Lifecycle management
     def cleanup(self) -> None:
         """Cleanup resources."""
-        try:
-            self.queue_manager.shutdown()
-            logger.info("Tool manager cleaned up")
-        except Exception as exc:
-            logger.error("Error during cleanup: %s", exc)
+        logger.info("Tool manager cleaned up")
 
     def shutdown(self, wait: bool = True) -> None:
         """Shutdown the system."""
