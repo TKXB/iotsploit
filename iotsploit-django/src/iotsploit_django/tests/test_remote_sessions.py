@@ -308,9 +308,11 @@ def test_assistant_ws_consumer_handles_remote_list_pull_push_close(tmp_path, mon
         consumer = FakeConsumer()
         await consumer.receive_json({"type": "remote.sessions"})
         await consumer.receive_json({"type": "remote.list", "request_id": "r-list", "sid": "sid-ws", "path": "."})
+        await asyncio.gather(*tuple(consumer._remote_tasks))
         await consumer.receive_json(
             {"type": "remote.pull", "request_id": "r-pull", "sid": "sid-ws", "remote_path": "/sdcard/Download/app.bin"}
         )
+        await asyncio.gather(*tuple(consumer._remote_tasks))
         pulled = next(m for m in sent if m.get("request_id") == "r-pull")
         await consumer.receive_json(
             {
@@ -322,7 +324,9 @@ def test_assistant_ws_consumer_handles_remote_list_pull_push_close(tmp_path, mon
                 "filename": "app.bin",
             }
         )
+        await asyncio.gather(*tuple(consumer._remote_tasks))
         await consumer.receive_json({"type": "remote.close", "sid": "sid-ws"})
+        await asyncio.gather(*tuple(consumer._remote_tasks))
 
     asyncio.run(run())
 
@@ -336,3 +340,127 @@ def test_assistant_ws_consumer_handles_remote_list_pull_push_close(tmp_path, mon
     assert push_msg["status"] == "ok" and push_msg["sha256"] == views._digest(payload)
     assert sent[-1] == {"type": "remote.sessions", "sessions": []}
     remote.close.assert_called_once()
+
+
+def test_websocket_remote_pull_does_not_block_turn_cancel(monkeypatch):
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from iotsploit_django.websocket import ai_assistant_consumer_impl as consumer_mod
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_action(action, payload):
+        started.set()
+        release.wait(timeout=5)
+        return {"status": "ok", "filename": "fw.bin"}
+
+    cancel_mock = AsyncMock()
+    monkeypatch.setattr(consumer_mod, "execute_remote_action", slow_action)
+    monkeypatch.setattr(consumer_mod, "list_active_sessions", lambda: [])
+    monkeypatch.setattr(consumer_mod.store, "load", AsyncMock(return_value=SimpleNamespace(id="sess-1")))
+    monkeypatch.setattr(consumer_mod.runtime, "cancel", cancel_mock)
+
+    sent = []
+
+    class FakeConsumer(consumer_mod.AIAssistantConsumer):
+        def __init__(self):
+            self.client_key = "testclient"
+            self.selected = "sess-1"
+
+        async def send_json(self, content, close=False):
+            sent.append(content)
+
+    async def run():
+        consumer = FakeConsumer()
+        await consumer.receive_json(
+            {"type": "remote.pull", "request_id": "r-slow", "sid": "sid-1", "remote_path": "/tmp/fw.bin"}
+        )
+        await asyncio.to_thread(started.wait, 2)
+        await consumer.receive_json({"type": "turn.cancel", "session_id": "sess-1"})
+        cancel_mock.assert_awaited_once_with("sess-1")
+        assert not any(m.get("request_id") == "r-slow" for m in sent)
+        release.set()
+        await asyncio.gather(*tuple(consumer._remote_tasks))
+
+    asyncio.run(run())
+
+    pull_msg = next(m for m in sent if m.get("request_id") == "r-slow")
+    assert pull_msg["type"] == "remote.transfer.result"
+    assert pull_msg["status"] == "ok"
+
+
+def test_websocket_remote_action_exception_emits_matching_request_id(monkeypatch):
+    import asyncio
+
+    from iotsploit_django.websocket import ai_assistant_consumer_impl as consumer_mod
+
+    def boom(action, payload):
+        raise RuntimeError(f"unexpected {action} crash")
+
+    monkeypatch.setattr(consumer_mod, "execute_remote_action", boom)
+    monkeypatch.setattr(consumer_mod, "list_active_sessions", lambda: [])
+
+    sent = []
+
+    class FakeConsumer(consumer_mod.AIAssistantConsumer):
+        def __init__(self):
+            self.client_key = "testclient"
+            self.selected = None
+
+        async def send_json(self, content, close=False):
+            sent.append(content)
+
+    async def run():
+        consumer = FakeConsumer()
+        await consumer.receive_json({"type": "remote.list", "request_id": "req-list", "sid": "sid-1", "path": "/tmp"})
+        await consumer.receive_json(
+            {"type": "remote.pull", "request_id": "req-pull", "sid": "sid-1", "remote_path": "/tmp/a.bin"}
+        )
+        await asyncio.gather(*tuple(consumer._remote_tasks))
+
+    asyncio.run(run())
+
+    list_msg = next(m for m in sent if m.get("request_id") == "req-list")
+    assert list_msg["type"] == "remote.list.result"
+    assert list_msg["status"] == "error"
+    assert list_msg["error"] == "transport_error"
+
+    pull_msg = next(m for m in sent if m.get("request_id") == "req-pull")
+    assert pull_msg["type"] == "remote.transfer.result"
+    assert pull_msg["status"] == "error"
+    assert pull_msg["error"] == "transport_error"
+
+
+def test_websocket_disconnect_cancels_inflight_remote_tasks(monkeypatch):
+    import asyncio
+
+    from iotsploit_django.websocket import ai_assistant_consumer_impl as consumer_mod
+
+    async def hang_list(self, data):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(consumer_mod.AIAssistantConsumer, "_run_remote_list", hang_list)
+
+    class FakeConsumer(consumer_mod.AIAssistantConsumer):
+        def __init__(self):
+            self.client_key = "testclient"
+            self.selected = None
+
+        async def send_json(self, content, close=False):
+            pass
+
+    async def run():
+        consumer = FakeConsumer()
+        await consumer.receive_json({"type": "remote.list", "request_id": "req-hang", "sid": "sid-1", "path": "."})
+        tasks = tuple(consumer._remote_tasks)
+        assert len(tasks) == 1
+        await consumer.disconnect(1000)
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        assert isinstance(results[0], asyncio.CancelledError)
+        assert not consumer._remote_tasks
+
+    asyncio.run(run())
