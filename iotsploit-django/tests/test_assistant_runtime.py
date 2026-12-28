@@ -1418,3 +1418,321 @@ def test_anthropic_stream_aiter_touches_activity_on_non_text_events(monkeypatch)
     emit.assert_awaited_once_with("text.delta", {"text": "Hello"})
 
 
+def test_mcp_policy_validation_naming_and_tool_parsing():
+    from iotsploit_django.agent_runtime import mcp_policy
+
+    assert mcp_policy.validate_server_name("r2-mcp") == "r2-mcp"
+    for bad in ("", "iotsploit", "bad_name", "Upper", "has space", "a" * 49):
+        with pytest.raises(ValueError):
+            mcp_policy.validate_server_name(bad)
+
+    assert mcp_policy.validate_server_url("http://127.0.0.1:9910/mcp") == "http://127.0.0.1:9910/mcp"
+    for bad_url in ("", "ftp://example.com", "/relative/path"):
+        with pytest.raises(ValueError):
+            mcp_policy.validate_server_url(bad_url)
+
+    servers = ("iotsploit", "r2mcp", "docs-api")
+    assert mcp_policy.parse_mcp_tool("mcp__r2mcp__disassemble_fn", servers) == ("r2mcp", "disassemble_fn")
+    assert mcp_policy.parse_mcp_tool("docs-api_search_docs", servers) == ("docs-api", "search_docs")
+    assert mcp_policy.parse_mcp_tool("iotsploit_list_devices", servers) == ("iotsploit", "list_devices")
+
+    assert mcp_policy.api_tool_name("iotsploit", "list_devices") == "list_devices"
+    assert mcp_policy.api_tool_name("r2mcp", "disassemble_fn") == "r2mcp__disassemble_fn"
+    long_name = mcp_policy.api_tool_name("r2mcp", "x" * 80)
+    assert len(long_name) <= 64 and long_name.startswith("r2mcp__")
+
+
+def test_session_creation_snapshots_full_mcp_config_across_edits(db):
+    from iotsploit_django.adapters.django.assistant import MCPServer
+    from iotsploit_django.agent_runtime import mcp_policy
+
+    r2 = MCPServer(name="r2mcp", url="http://127.0.0.1:9910/mcp", enabled=True)
+    r2.set_headers({"Authorization": "Bearer secret-token-12345"})
+    r2.save()
+    MCPServer.objects.create(name="disabled-srv", url="http://127.0.0.1:9920/mcp", enabled=False)
+
+    created = store.create.func("client-snap", mode="api")
+    session = AssistantSession.objects.get(id=created["id"])
+
+    # Mutate and delete the DB server after session creation; snapshot must stay intact.
+    r2.url = "http://127.0.0.1:9999/mcp"
+    r2.save()
+    r2.delete()
+
+    resolved = mcp_policy.deserialize_server_snapshot(session.mcp_servers)
+    assert [(s.name, s.url, s.required) for s in resolved] == [
+        ("iotsploit", mcp_policy.mcp_url(), True),
+        ("r2mcp", "http://127.0.0.1:9910/mcp", False),
+    ]
+    assert resolved[1].headers == {"Authorization": "Bearer secret-token-12345"}
+    # Headers must not be stored in plaintext inside the session JSON.
+    assert "secret-token-12345" not in json.dumps(session.mcp_servers)
+
+
+def test_mcp_server_rest_crud_masking_and_test_endpoints(db, monkeypatch):
+    from django.test import Client
+    from iotsploit_django.agent_runtime import providers as providers_mod
+
+    client = Client()
+
+    # Initial list always includes built-in iotsploit.
+    res = client.get("/api/mcp-servers/")
+    assert res.status_code == 200
+    payload = res.json()
+    assert payload["success"] is True
+    assert payload["data"][0]["name"] == "iotsploit"
+    assert payload["data"][0]["builtin"] is True
+
+    # Invalid / reserved names rejected.
+    bad = client.post(
+        "/api/mcp-servers/create/",
+        data=json.dumps({"name": "bad_underscore", "url": "http://127.0.0.1:9910/mcp"}),
+        content_type="application/json",
+    )
+    assert bad.status_code == 400
+
+    # Create valid external server with encrypted headers.
+    created = client.post(
+        "/api/mcp-servers/create/",
+        data=json.dumps({
+            "name": "r2mcp",
+            "url": "http://127.0.0.1:9910/mcp",
+            "headers": {"Authorization": "Bearer super-secret-value"},
+            "enabled": True,
+        }),
+        content_type="application/json",
+    )
+    assert created.status_code == 201
+    srv = created.json()["data"]
+    assert srv["name"] == "r2mcp"
+    assert "super-secret-value" not in srv["headers_masked"]["Authorization"]
+
+    # Update enabled flag without clobbering stored headers.
+    upd = client.put(
+        f"/api/mcp-servers/{srv['id']}/update/",
+        data=json.dumps({"enabled": False}),
+        content_type="application/json",
+    )
+    assert upd.status_code == 200
+    assert upd.json()["data"]["enabled"] is False
+    assert "Authorization" in upd.json()["data"]["headers_masked"]
+
+    # Test endpoint calls test_mcp_server with decrypted headers.
+    seen = {}
+
+    async def fake_probe(url, headers=None, *, timeout=5.0):
+        seen["url"] = url
+        seen["headers"] = headers
+        return {"success": True, "latency_ms": 12, "tool_count": 1, "tools": [{"name": "disasm", "description": ""}]}
+
+    monkeypatch.setattr("iotsploit_django.view_handlers.mcp_server_views.test_mcp_server", fake_probe)
+    test_res = client.post(f"/api/mcp-servers/{srv['id']}/test/")
+    assert test_res.status_code == 200
+    assert test_res.json()["tool_count"] == 1
+    assert seen == {"url": "http://127.0.0.1:9910/mcp", "headers": {"Authorization": "Bearer super-secret-value"}}
+
+    # Built-in test endpoint works too.
+    builtin_res = client.post("/api/mcp-servers/builtin/test/")
+    assert builtin_res.status_code == 200
+    assert builtin_res.json()["success"] is True
+
+    # Delete removes DB row.
+    deleted = client.delete(f"/api/mcp-servers/{srv['id']}/delete/")
+    assert deleted.status_code == 200
+    assert len(client.get("/api/mcp-servers/").json()["data"]) == 1
+    assert providers_mod is providers
+
+
+@pytest.mark.parametrize("engine", ["claude", "codex", "opencode", "qoderclicn"])
+def test_prepare_writes_multi_server_configs_with_private_permissions(tmp_path, monkeypatch, engine):
+    from iotsploit_django.agent_runtime.mcp_policy import MCPServerSpec
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    if engine == "qoderclicn":
+        qauth = tmp_path / ".qoder-cn" / ".auth"
+        qauth.mkdir(parents=True)
+        (qauth / "user").write_text("u")
+        (qauth / "machine_id").write_text("m")
+
+    servers = [
+        MCPServerSpec(name="iotsploit", url="http://127.0.0.1:9900/mcp", required=True),
+        MCPServerSpec(
+            name="r2mcp",
+            url="http://127.0.0.1:9910/mcp",
+            headers={"Authorization": "Bearer top-secret"},
+            required=False,
+        ),
+    ]
+    folder = tmp_path / f"conv-{engine}"
+    args, env = agents.prepare(engine, folder, None, servers=servers)
+
+    if engine == "claude":
+        cfg_path = folder / "mcp.json"
+        assert (cfg_path.stat().st_mode & 0o777) == 0o600
+        assert json.loads(cfg_path.read_text())["mcpServers"]["r2mcp"]["headers"] == {"Authorization": "Bearer top-secret"}
+        assert args[args.index("--allowed-tools") + 1] == "mcp__iotsploit__*,mcp__r2mcp__*"
+    elif engine == "codex":
+        cfg_path = folder / "codex" / "config.toml"
+        assert (cfg_path.stat().st_mode & 0o777) == 0o600
+        toml_text = cfg_path.read_text()
+        assert "[mcp_servers.iotsploit]" in toml_text and "required = true" in toml_text
+        assert "[mcp_servers.r2mcp]" in toml_text and "required = false" in toml_text
+        assert "top-secret" not in toml_text
+        assert "env_http_headers" in toml_text
+        assert env["IOTSPLOIT_MCP_HDR_1_0"] == "Bearer top-secret"
+    elif engine == "opencode":
+        cfg_path = folder / "opencode.json"
+        assert (cfg_path.stat().st_mode & 0o777) == 0o600
+        cfg = json.loads(cfg_path.read_text())
+        assert cfg["permission"] == {"*": "deny", "iotsploit_*": "allow", "r2mcp_*": "allow"}
+        assert cfg["mcp"]["r2mcp"]["headers"] == {"Authorization": "Bearer top-secret"}
+    else:
+        cfg_path = folder / "mcp.json"
+        assert (cfg_path.stat().st_mode & 0o777) == 0o600
+        assert args[args.index("--allowed-tools") + 1] == "mcp_list,mcp_get,mcp__iotsploit__*,mcp__r2mcp__*"
+
+
+def test_validate_init_event_allows_disconnected_optional_server_but_requires_iotsploit():
+    from iotsploit_django.agent_runtime.errors import AssistantError
+
+    # Optional server failed/disconnected -> allowed (warning only).
+    agents._validate_init_event(
+        "claude",
+        {
+            "plugins": [],
+            "mcp_servers": [
+                {"name": "iotsploit", "status": "connected"},
+                {"name": "r2mcp", "status": "failed"},
+            ],
+            "tools": ["mcp__iotsploit__list_devices"],
+        },
+        allowed_servers=("iotsploit", "r2mcp"),
+    )
+
+    # Required iotsploit failed -> still raises BACKEND_UNREACHABLE.
+    with pytest.raises(AssistantError) as exc_info:
+        agents._validate_init_event(
+            "claude",
+            {
+                "plugins": [],
+                "mcp_servers": [
+                    {"name": "iotsploit", "status": "failed"},
+                    {"name": "r2mcp", "status": "connected"},
+                ],
+                "tools": ["mcp__r2mcp__disasm"],
+            },
+            allowed_servers=("iotsploit", "r2mcp"),
+        )
+    assert exc_info.value.code == "BackendUnreachable"
+
+
+def test_api_turn_routes_external_mcp_tools_and_skips_unreachable_optionals(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    iot_tool = SimpleNamespace(name="list_devices", description="List", inputSchema={"type": "object", "properties": {}})
+    r2_tool = SimpleNamespace(name="disasm", description="Disasm", inputSchema={"type": "object", "properties": {}})
+    seen_tools = []
+
+    @asynccontextmanager
+    async def fake_open(url, headers=None):
+        if "9920" in url:
+            raise ConnectionError("offline optional server")
+        if "9910" in url:
+            assert headers == {"X-Token": "abc"}
+            yield SimpleNamespace(
+                list_tools=AsyncMock(return_value=SimpleNamespace(tools=[r2_tool])),
+                call_tool=AsyncMock(
+                    return_value=SimpleNamespace(content=[SimpleNamespace(text='{"asm":"nop"}')], isError=False)
+                ),
+            )
+        else:
+            yield SimpleNamespace(
+                list_tools=AsyncMock(return_value=SimpleNamespace(tools=[iot_tool])),
+                call_tool=AsyncMock(
+                    return_value=SimpleNamespace(content=[SimpleNamespace(text='{"devices":[]}')], isError=False)
+                ),
+            )
+
+    monkeypatch.setattr(providers, "_open_mcp_session", fake_open)
+
+    rounds = [
+        [
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="tool_calls",
+                        delta=SimpleNamespace(
+                            content=None,
+                            tool_calls=[
+                                SimpleNamespace(
+                                    index=0,
+                                    id="c1",
+                                    function=SimpleNamespace(name="r2mcp__disasm", arguments='{"addr":"0x0"}'),
+                                )
+                            ],
+                        ),
+                    )
+                ]
+            )
+        ],
+        [
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        delta=SimpleNamespace(content="Decoded nop", tool_calls=None),
+                    )
+                ]
+            )
+        ],
+    ]
+
+    async def fake_create(**kwargs):
+        seen_tools.append([t["function"]["name"] for t in kwargs.get("tools", [])])
+        items = rounds.pop(0)
+
+        async def gen():
+            for item in items:
+                yield item
+
+        return gen()
+
+    class FakeClient:
+        chat = SimpleNamespace(completions=SimpleNamespace(create=fake_create))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(AsyncOpenAI=lambda **kwargs: FakeClient(), AsyncAzureOpenAI=None))
+
+    session = SimpleNamespace(
+        history=[{"role": "user", "content": "Disassemble"}],
+        mcp_servers=[
+            {"name": "iotsploit", "url": "http://127.0.0.1:9900/mcp", "required": True},
+            {"name": "r2mcp", "url": "http://127.0.0.1:9910/mcp", "headers": {"X-Token": "abc"}, "required": False},
+            {"name": "dead-srv", "url": "http://127.0.0.1:9920/mcp", "required": False},
+        ],
+    )
+    config = SimpleNamespace(
+        provider="openai",
+        model_name="gpt-4o",
+        api_url="https://api.example.test/v1",
+        extra_config={},
+        get_api_key=lambda: "sk-test",
+    )
+    emit = AsyncMock()
+
+    asyncio.run(providers.api_turn(session, config, emit))
+
+    assert seen_tools[0] == ["list_devices", "r2mcp__disasm"]
+    assert [call.args for call in emit.await_args_list] == [
+        ("tool.start", {"name": "disasm", "arguments": {"addr": "0x0"}, "call_id": "c1", "server": "r2mcp"}),
+        ("tool.result", {"name": "disasm", "output": '{"asm":"nop"}', "call_id": "c1", "server": "r2mcp"}),
+        ("text.delta", {"text": "Decoded nop"}),
+    ]
+
+
+
