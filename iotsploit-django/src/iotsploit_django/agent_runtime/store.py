@@ -7,7 +7,8 @@ from django.utils import timezone
 import time
 import uuid
 
-from iotsploit_django.adapters.django.assistant import AssistantEvent, AssistantSession
+from iotsploit_django.adapters.django.assistant import AssistantEvent, AssistantSession, MCPServer
+from iotsploit_django.agent_runtime.mcp_policy import resolve_servers, serialize_server_snapshot
 from iotsploit_django.models.AIModel_Model import AIModelConfig
 
 
@@ -25,6 +26,9 @@ def sessions(client_key):
 
 @database_sync_to_async
 def create(client_key, **fields):
+    if "mcp_servers" not in fields:
+        servers = resolve_servers(list(MCPServer.objects.filter(enabled=True).order_by("name")))
+        fields["mcp_servers"] = serialize_server_snapshot(servers)
     return summary(AssistantSession.objects.create(client_key=client_key, **fields))
 
 
@@ -96,6 +100,11 @@ def configs():
     return list(
         AIModelConfig.objects.filter(is_active=True).values("id", "name", "provider", "model_name", "is_default")
     )
+
+
+@database_sync_to_async
+def enabled_mcp_servers():
+    return resolve_servers(list(MCPServer.objects.filter(enabled=True).order_by("name")))
 
 
 @database_sync_to_async
