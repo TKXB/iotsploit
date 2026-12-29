@@ -11,6 +11,9 @@ Usage:
     python tools/testing/run_gate.py
     python tools/testing/run_gate.py -- -m "unit or contract"
 
+On Linux, import smoke and pytest run headlessly so cmd2 cannot block on
+a desktop clipboard. Import smoke fails after 120 seconds.
+
 Everything after a lone `--` is forwarded to pytest, which is how the
 cross-platform matrix narrows to the markers a runner without hardware or Redis
 can honestly execute.
@@ -34,12 +37,15 @@ network, so it stays a CI-only step.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+IMPORT_TIMEOUT = 120
 TESTING_DIR = Path(__file__).resolve().parent
 
 
@@ -62,14 +68,35 @@ def _steps(pytest_args: list[str]) -> tuple[tuple[str, list[str]], ...]:
     )
 
 
+def _run_step(name: str, command: list[str]) -> int:
+    env = os.environ.copy()
+    if sys.platform == "linux" and name in ("import smoke", "pytest"):
+        # cmd2 probes the desktop clipboard at import time, including in collection.
+        env.pop("DISPLAY", None)
+        env.pop("WAYLAND_DISPLAY", None)
+
+    if name != "import smoke":
+        return subprocess.run(command, cwd=REPO_ROOT, env=env).returncode
+
+    with TemporaryDirectory() as directory:
+        progress = Path(directory) / "module"
+        env["IOTSPLOIT_IMPORT_PROGRESS"] = str(progress)
+        try:
+            return subprocess.run(command, cwd=REPO_ROOT, env=env, timeout=IMPORT_TIMEOUT).returncode
+        except subprocess.TimeoutExpired:
+            last = progress.read_text(encoding="utf-8") if progress.exists() else "unknown"
+            print(f"Import timed out after {IMPORT_TIMEOUT}s. Last module attempted: {last}", flush=True)
+            return 1
+
+
 def main() -> int:
     pytest_args = _split_pytest_args(sys.argv[1:])
 
     for name, command in _steps(pytest_args):
         print(f"-- {name} ".ljust(66, "-"), flush=True)
-        result = subprocess.run(command, cwd=REPO_ROOT)
-        if result.returncode != 0:
-            print(f"\nFAILED: {name} (exit {result.returncode}).", flush=True)
+        returncode = _run_step(name, command)
+        if returncode != 0:
+            print(f"\nFAILED: {name} (exit {returncode}).", flush=True)
             return 1
         print(flush=True)
 
