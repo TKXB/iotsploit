@@ -500,10 +500,14 @@ async def cli_turn(session, prompt, emit, *, on_activity=None):
                         target = None
                         arguments = {}
                         if raw_name == "mcp_call":
-                            server_name, target = parse_mcp_tool(
-                                raw_input.get("toolName") or raw_input.get("name") or raw_name,
-                                server_names,
-                            )
+                            raw_tool = str(raw_input.get("toolName") or raw_input.get("name") or raw_name)
+                            raw_server = str(raw_input.get("serverName") or raw_input.get("server") or "").strip()
+                            if raw_server and raw_server in server_names:
+                                prefix = f"mcp__{raw_server}__"
+                                server_name = raw_server
+                                target = raw_tool[len(prefix):] if raw_tool.startswith(prefix) else raw_tool
+                            else:
+                                server_name, target = parse_mcp_tool(raw_tool, server_names)
                             arguments = raw_input.get("arguments") if isinstance(raw_input.get("arguments"), dict) else {}
                         elif raw_name.startswith(mcp_prefixes):
                             server_name, target = parse_mcp_tool(raw_name, server_names)
@@ -607,11 +611,13 @@ async def codex_turn(process, session, prompt, emit, *, on_activity=None, server
     pending_tools = {}
 
     def _resolve_codex_tool(item):
-        raw_tool = item.get("tool") or item.get("name") or ""
+        raw_tool = str(item.get("tool") or item.get("name") or "")
         raw_server = str(item.get("server") or "").strip()
-        parsed_server, target = parse_mcp_tool(raw_tool, allowed_names)
-        server_name = raw_server if raw_server in allowed_names else parsed_server
-        return server_name, target
+        if raw_server and raw_server in allowed_names:
+            prefix = f"mcp__{raw_server}__"
+            target = raw_tool[len(prefix):] if raw_tool.startswith(prefix) else raw_tool
+            return raw_server, target
+        return parse_mcp_tool(raw_tool, allowed_names)
 
     async def send(message):
         process.stdin.write((json.dumps(message) + "\n").encode())

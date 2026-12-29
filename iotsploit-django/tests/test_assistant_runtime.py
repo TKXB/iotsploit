@@ -1520,16 +1520,21 @@ def test_mcp_server_rest_crud_masking_and_test_endpoints(db, monkeypatch):
     # Test endpoint calls test_mcp_server with decrypted headers.
     seen = {}
 
-    async def fake_probe(url, headers=None, *, timeout=5.0):
+    async def fake_probe(url, headers=None, *, server_name=None, timeout=5.0):
         seen["url"] = url
         seen["headers"] = headers
+        seen["server_name"] = server_name
         return {"success": True, "latency_ms": 12, "tool_count": 1, "tools": [{"name": "disasm", "description": ""}]}
 
     monkeypatch.setattr("iotsploit_django.view_handlers.mcp_server_views.test_mcp_server", fake_probe)
     test_res = client.post(f"/api/mcp-servers/{srv['id']}/test/")
     assert test_res.status_code == 200
     assert test_res.json()["tool_count"] == 1
-    assert seen == {"url": "http://127.0.0.1:9910/mcp", "headers": {"Authorization": "Bearer super-secret-value"}}
+    assert seen == {
+        "url": "http://127.0.0.1:9910/mcp",
+        "headers": {"Authorization": "Bearer super-secret-value"},
+        "server_name": "r2mcp",
+    }
 
     # Built-in test endpoint works too.
     builtin_res = client.post("/api/mcp-servers/builtin/test/")
@@ -1733,6 +1738,233 @@ def test_api_turn_routes_external_mcp_tools_and_skips_unreachable_optionals(monk
         ("tool.result", {"name": "disasm", "output": '{"asm":"nop"}', "call_id": "c1", "server": "r2mcp"}),
         ("text.delta", {"text": "Decoded nop"}),
     ]
+
+
+def test_optional_server_call_tool_failure_emits_tool_error_without_killing_turn(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    iot_tool = SimpleNamespace(name="list_devices", description="List", inputSchema={"type": "object", "properties": {}})
+    r2_tool = SimpleNamespace(name="disasm", description="Disasm", inputSchema={"type": "object", "properties": {}})
+    captured_tool_messages = []
+
+    @asynccontextmanager
+    async def fake_open(url, headers=None):
+        if "9910" in url:
+            yield SimpleNamespace(
+                list_tools=AsyncMock(return_value=SimpleNamespace(tools=[r2_tool])),
+                call_tool=AsyncMock(side_effect=RuntimeError("r2 crashed mid-call")),
+            )
+        else:
+            yield SimpleNamespace(
+                list_tools=AsyncMock(return_value=SimpleNamespace(tools=[iot_tool])),
+                call_tool=AsyncMock(
+                    return_value=SimpleNamespace(content=[SimpleNamespace(text='{"devices":[]}')], isError=False)
+                ),
+            )
+
+    monkeypatch.setattr(providers, "_open_mcp_session", fake_open)
+    rounds = [
+        [
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="tool_calls",
+                        delta=SimpleNamespace(
+                            content=None,
+                            tool_calls=[
+                                SimpleNamespace(
+                                    index=0,
+                                    id="c1",
+                                    function=SimpleNamespace(name="r2mcp__disasm", arguments="{}"),
+                                )
+                            ],
+                        ),
+                    )
+                ]
+            )
+        ],
+        [
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        delta=SimpleNamespace(content="r2 failed, continuing cleanly", tool_calls=None),
+                    )
+                ]
+            )
+        ],
+    ]
+
+    async def fake_create(**kwargs):
+        captured_tool_messages.append(list(kwargs["messages"]))
+        items = rounds.pop(0)
+
+        async def gen():
+            for item in items:
+                yield item
+
+        return gen()
+
+    class FakeClient:
+        chat = SimpleNamespace(completions=SimpleNamespace(create=fake_create))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(AsyncOpenAI=lambda **kwargs: FakeClient(), AsyncAzureOpenAI=None))
+
+    session = SimpleNamespace(
+        history=[{"role": "user", "content": "Disassemble"}],
+        mcp_servers=[
+            {"name": "iotsploit", "url": "http://127.0.0.1:9900/mcp", "required": True},
+            {"name": "r2mcp", "url": "http://127.0.0.1:9910/mcp", "required": False},
+        ],
+    )
+    config = SimpleNamespace(
+        provider="openai",
+        model_name="gpt-4o",
+        api_url="https://api.example.test/v1",
+        extra_config={},
+        get_api_key=lambda: "sk-test",
+    )
+    emit = AsyncMock()
+
+    asyncio.run(providers.api_turn(session, config, emit))
+
+    emitted = [call.args for call in emit.await_args_list]
+    assert emitted[0] == ("tool.start", {"name": "disasm", "arguments": {}, "call_id": "c1", "server": "r2mcp"})
+    assert emitted[1][0] == "tool.error"
+    assert emitted[1][1]["server"] == "r2mcp"
+    assert "r2 crashed mid-call" in emitted[1][1]["output"]
+    assert "iotsploit-mcp" not in emitted[1][1]["output"]
+    assert emitted[2] == ("text.delta", {"text": "r2 failed, continuing cleanly"})
+    assert any(m.get("role") == "tool" and "r2 crashed mid-call" in m.get("content", "") for m in captured_tool_messages[1])
+
+
+def test_optional_server_connect_timeout_does_not_block_turn(monkeypatch):
+    from contextlib import asynccontextmanager
+    import time
+
+    iot_tool = SimpleNamespace(name="list_devices", description="List", inputSchema={"type": "object", "properties": {}})
+
+    @asynccontextmanager
+    async def fake_open(url, headers=None):
+        if "9999" in url:
+            await asyncio.sleep(5)
+        yield SimpleNamespace(
+            list_tools=AsyncMock(return_value=SimpleNamespace(tools=[iot_tool])),
+            call_tool=AsyncMock(),
+        )
+
+    monkeypatch.setattr(providers, "_open_mcp_session", fake_open)
+    monkeypatch.setattr(providers, "OPTIONAL_MCP_CONNECT_TIMEOUT_S", 0.05)
+
+    async def _run():
+        session = SimpleNamespace(
+            mcp_servers=[
+                {"name": "iotsploit", "url": "http://127.0.0.1:9900/mcp", "required": True},
+                {"name": "slow-a", "url": "http://127.0.0.1:9999/mcp", "required": False},
+                {"name": "slow-b", "url": "http://127.0.0.1:9999/mcp", "required": False},
+            ]
+        )
+        t0 = time.monotonic()
+        async with providers._open_session_mcp_tools(session) as (primary, exposed, _):
+            elapsed = time.monotonic() - t0
+            return primary, [name for name, _ in exposed], elapsed
+
+    primary, tool_names, elapsed = asyncio.run(_run())
+    assert primary is not None
+    assert tool_names == ["list_devices"]
+    assert elapsed < 0.5
+
+
+def test_test_mcp_server_reports_external_error_without_blaming_iotsploit(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def failing_client(url, **kwargs):
+        raise ConnectionRefusedError("Connection refused on 9910")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(providers, "streamablehttp_client", failing_client)
+
+    ext_res = asyncio.run(providers.test_mcp_server("http://127.0.0.1:9910/mcp", server_name="r2mcp"))
+    assert ext_res["success"] is False
+    assert "r2mcp" in ext_res["error"]
+    assert "Connection refused on 9910" in ext_res["error"]
+    assert "iotsploit-mcp" not in ext_res["error"]
+
+    builtin_res = asyncio.run(providers.test_mcp_server("http://127.0.0.1:9900/mcp", server_name="iotsploit"))
+    assert builtin_res["success"] is False
+    assert "iotsploit-mcp" in builtin_res["error"]
+
+
+def test_codex_and_qoder_preserve_tool_names_when_server_matches_prefix(tmp_path, monkeypatch):
+    # Codex: server="iotsploit", tool="remote_login" while external server "remote" exists
+    # must NOT strip "remote_" into "login".
+    monkeypatch.setenv("IOTSPLOIT_ASSISTANT_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    session = SimpleNamespace(
+        id="codex-prefix-test",
+        engine="codex",
+        binary_path="/usr/bin/codex",
+        native_session_id="",
+        mcp_servers=[
+            {"name": "iotsploit", "url": "http://127.0.0.1:9900/mcp", "required": True},
+            {"name": "remote", "url": "http://127.0.0.1:9910/mcp", "required": False},
+        ],
+    )
+    script = [
+        {"id": 1, "result": {}},
+        {"id": 2, "result": {"thread": {"id": "th-1"}}},
+        {"id": 3, "result": {"turn": {"id": "tu-1"}}},
+        {
+            "method": "item/started",
+            "params": {"item": {"type": "mcpToolCall", "id": "m1", "server": "iotsploit", "tool": "remote_login", "arguments": {}}},
+        },
+        {
+            "method": "item/completed",
+            "params": {
+                "item": {
+                    "type": "mcpToolCall",
+                    "id": "m1",
+                    "server": "iotsploit",
+                    "tool": "remote_login",
+                    "result": {"content": [{"text": "ok"}]},
+                }
+            },
+        },
+        {"method": "item/agentMessage/delta", "params": {"delta": "Done"}},
+        {"method": "turn/completed", "params": {"turn": {"status": "completed"}}},
+    ]
+
+    class FakeStdin:
+        def write(self, data):
+            pass
+
+        async def drain(self):
+            pass
+
+    class FakeStdout:
+        def __init__(self, lines):
+            self._lines = [f"{json.dumps(item)}\n".encode() for item in lines]
+
+        async def readline(self):
+            return self._lines.pop(0) if self._lines else b""
+
+    proc = SimpleNamespace(stdin=FakeStdin(), stdout=FakeStdout(script))
+    emit = AsyncMock()
+    asyncio.run(agents.codex_turn(proc, session, "hi", emit, server_names=("iotsploit", "remote")))
+
+    assert [call.args for call in emit.await_args_list] == [
+        ("tool.start", {"name": "remote_login", "arguments": {}, "call_id": "m1"}),
+        ("tool.result", {"name": "remote_login", "output": "ok", "call_id": "m1"}),
+        ("text.delta", {"text": "Done"}),
+    ]
+
 
 
 

@@ -126,7 +126,11 @@ def mcp_server_test(request, pk):
         server = MCPServer.objects.get(pk=pk)
     except ObjectDoesNotExist:
         return JsonResponse({"success": False, "error": "MCP server not found."}, status=404)
-    result = async_to_sync(test_mcp_server)(server.url, headers=server.get_headers())
+    result = async_to_sync(test_mcp_server)(
+        server.url,
+        headers=server.get_headers(),
+        server_name=server.name,
+    )
     return JsonResponse(result)
 
 

@@ -35,31 +35,61 @@ SYSTEM = (
     "Never invent device or tool results."
 )
 MAX_TOOL_ROUNDS = 8
+OPTIONAL_MCP_CONNECT_TIMEOUT_S = 4.0
+
+
+def _unwrap_exception_message(exc):
+    sub = getattr(exc, "exceptions", None)
+    if sub:
+        parts = [_unwrap_exception_message(child) for child in sub]
+        return "; ".join(part for part in parts if part) or str(exc)
+    if isinstance(exc, AssistantError):
+        return exc.message
+    return str(exc).strip() or type(exc).__name__
 
 
 @asynccontextmanager
-async def _open_mcp_session(url, headers=None):
-    try:
-        kwargs = {"headers": headers} if headers else {}
-        async with streamablehttp_client(url, **kwargs) as (read, write, _), ClientSession(read, write) as mcp_session:
+async def _open_mcp_session(url, headers=None, *, server_name=MCP_SERVER_NAME):
+    kwargs = {"headers": headers} if headers else {}
+    async with AsyncExitStack() as stack:
+        try:
+            read, write, _ = await stack.enter_async_context(streamablehttp_client(url, **kwargs))
+            mcp_session = await stack.enter_async_context(ClientSession(read, write))
             await mcp_session.initialize()
-            yield mcp_session
-    except ValueError:
-        raise
-    except BaseException as exc:
-        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+        except ValueError:
             raise
-        logger.exception("MCP session connection failed for %s", url)
-        raise AssistantError(BACKEND_UNREACHABLE, MCP_OFFLINE_ERROR) from exc
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
+                raise
+            logger.exception("MCP session connection failed for %s (%s)", server_name, url)
+            if server_name == MCP_SERVER_NAME:
+                raise AssistantError(BACKEND_UNREACHABLE, MCP_OFFLINE_ERROR) from exc
+            detail = _unwrap_exception_message(exc)
+            raise AssistantError(
+                BACKEND_UNREACHABLE,
+                f"MCP server '{server_name}' is unreachable: {detail}",
+            ) from exc
+        yield mcp_session
 
 
-async def _call_mcp_tool(mcp_session, name, arguments, call_id, emit, *, server=MCP_SERVER_NAME):
+async def _call_mcp_tool(mcp_session, name, arguments, call_id, emit, *, server=MCP_SERVER_NAME, required=True):
     args = arguments if isinstance(arguments, dict) else {}
     start_payload = {"name": name, "arguments": args, "call_id": call_id}
     if server and server != MCP_SERVER_NAME:
         start_payload["server"] = server
     await emit("tool.start", start_payload)
-    result = await mcp_session.call_tool(name, args)
+    try:
+        result = await mcp_session.call_tool(name, args)
+    except Exception as exc:
+        if required:
+            raise
+        logger.warning("Optional MCP server '%s' tool '%s' failed: %s", server, name, exc)
+        output = f"Optional MCP server '{server}' tool '{name}' failed: {_unwrap_exception_message(exc)}"
+        done_payload = {"name": name, "output": output, "call_id": call_id}
+        if server and server != MCP_SERVER_NAME:
+            done_payload["server"] = server
+        await emit("tool.error", done_payload)
+        return output, True
     output = format_tool_output(result.content)
     error = is_tool_error(output, result.isError)
     done_payload = {"name": name, "output": output, "call_id": call_id}
@@ -83,13 +113,15 @@ async def list_mcp_tool_names(url=None, *, timeout=2.0):
         return None
 
 
-async def test_mcp_server(url, headers=None, *, timeout=5.0):
+async def test_mcp_server(url, headers=None, *, server_name=None, timeout=5.0):
     """Connect to one HTTP MCP server, list its tools, and return a status dict."""
     started = time.monotonic()
+    label = server_name or MCP_SERVER_NAME
     try:
         async def _probe():
-            cm = _open_mcp_session(url, headers=headers) if headers else _open_mcp_session(url)
-            async with cm as session:
+            kwargs = {"headers": headers} if headers else {}
+            async with streamablehttp_client(url, **kwargs) as (read, write, _), ClientSession(read, write) as session:
+                await session.initialize()
                 tools = (await session.list_tools()).tools
                 return [
                     {
@@ -114,13 +146,16 @@ async def test_mcp_server(url, headers=None, *, timeout=5.0):
             "latency_ms": latency_ms,
             "error": f"Connection timed out after {timeout:g}s.",
         }
-    except Exception as exc:
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
+            raise
         latency_ms = int((time.monotonic() - started) * 1000)
-        detail = exc.message if isinstance(exc, AssistantError) else (str(exc).strip() or type(exc).__name__)
+        detail = _unwrap_exception_message(exc)
+        error_msg = MCP_OFFLINE_ERROR if label == MCP_SERVER_NAME else f"MCP server '{label}' is unreachable: {detail}"
         return {
             "success": False,
             "latency_ms": latency_ms,
-            "error": detail,
+            "error": error_msg,
         }
 
 
@@ -143,29 +178,69 @@ def _activity_hook(emit, on_activity=None):
 
 @asynccontextmanager
 async def _open_session_mcp_tools(session):
-    """Open one MCP ClientSession per server in session.mcp_servers.
+    """Open one MCP ClientSession per server in session.mcp_servers in parallel.
 
-    Required servers (iotsploit) propagate connection errors; optional external
-    servers log a warning and are skipped so a dead external server never breaks
-    the chat.
+    Each server's context manager is entered and exited in its own task so anyio
+    cancel scopes stay task-local. Required servers (iotsploit) propagate errors;
+    optional external servers use a short connect timeout and are skipped on failure.
     """
     servers = deserialize_server_snapshot(getattr(session, "mcp_servers", None))
-    async with AsyncExitStack() as stack:
-        primary_session = None
-        exposed_tools = []
-        tool_routes = {}
-        for server in servers:
-            try:
-                cm = _open_mcp_session(server.url, headers=server.headers) if server.headers else _open_mcp_session(server.url)
-                mcp_session = await stack.enter_async_context(cm)
+    loop = asyncio.get_running_loop()
+    close_event = asyncio.Event()
+    holders = []
+
+    async def _hold_server(server, ready_future):
+        try:
+            cm = (
+                _open_mcp_session(server.url, headers=server.headers)
+                if server.headers
+                else _open_mcp_session(server.url)
+            )
+            async with cm as mcp_session:
                 tools = (await mcp_session.list_tools()).tools
+                if not ready_future.done():
+                    ready_future.set_result((mcp_session, tools))
+                await close_event.wait()
+        except BaseException as exc:
+            if not ready_future.done():
+                ready_future.set_exception(exc)
+            elif not server.required and not isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
+                logger.warning("Optional MCP server '%s' exited with error: %s", server.name, exc)
+
+    for server in servers:
+        ready = loop.create_future()
+        task = asyncio.create_task(_hold_server(server, ready))
+        holders.append((server, ready, task))
+
+    try:
+        async def _await_server(server, ready, task):
+            try:
+                if server.required:
+                    return server, await ready
+                return server, await asyncio.wait_for(asyncio.shield(ready), timeout=OPTIONAL_MCP_CONNECT_TIMEOUT_S)
             except BaseException as exc:
                 if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
                     raise
                 if server.required:
                     raise
-                logger.warning("Skipping unreachable optional MCP server '%s' (%s): %s", server.name, server.url, exc)
+                task.cancel()
+                logger.warning(
+                    "Skipping unreachable optional MCP server '%s' (%s): %s",
+                    server.name,
+                    server.url,
+                    _unwrap_exception_message(exc),
+                )
+                return server, None
+
+        results = await asyncio.gather(*(_await_server(s, r, t) for s, r, t in holders))
+
+        primary_session = None
+        exposed_tools = []
+        tool_routes = {}
+        for server, connected in results:
+            if connected is None:
                 continue
+            mcp_session, tools = connected
             if server.name == MCP_SERVER_NAME and primary_session is None:
                 primary_session = mcp_session
             for tool in tools:
@@ -178,9 +253,18 @@ async def _open_session_mcp_tools(session):
                         tool_routes[exposed_name][1],
                     )
                     continue
-                tool_routes[exposed_name] = (mcp_session, server.name, tool.name)
+                tool_routes[exposed_name] = (mcp_session, server.name, tool.name, server.required)
                 exposed_tools.append((exposed_name, tool))
         yield primary_session, exposed_tools, tool_routes
+    finally:
+        close_event.set()
+        for _, _, task in holders:
+            if not task.done():
+                try:
+                    await asyncio.wait_for(task, timeout=2.0)
+                except BaseException:
+                    task.cancel()
+        await asyncio.gather(*(task for _, _, task in holders), return_exceptions=True)
 
 
 async def api_turn(session, config, emit, *, on_activity=None):
@@ -209,12 +293,20 @@ async def api_turn(session, config, emit, *, on_activity=None):
         async def _dispatch_tool(exposed_name, args, call_id):
             route = tool_routes.get(exposed_name)
             if route is not None:
-                target_session, server_name, raw_name = route
+                target_session, server_name, raw_name, is_required = route
             elif primary_session is not None:
-                target_session, server_name, raw_name = primary_session, MCP_SERVER_NAME, exposed_name
+                target_session, server_name, raw_name, is_required = primary_session, MCP_SERVER_NAME, exposed_name, True
             else:
                 raise AssistantError(PLUGIN_FAILED, f"Unknown or unavailable tool: {exposed_name}")
-            return await _call_mcp_tool(target_session, raw_name, args, call_id, emit, server=server_name)
+            return await _call_mcp_tool(
+                target_session,
+                raw_name,
+                args,
+                call_id,
+                emit,
+                server=server_name,
+                required=is_required,
+            )
 
         if provider == "anthropic":
             from anthropic import AsyncAnthropic
