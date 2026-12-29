@@ -163,6 +163,9 @@ class SessionSSH:
                 banner_timeout=10,
                 channel_timeout=10,
             )
+            transport = self.client.get_transport()
+            if transport is not None:
+                transport.set_keepalive(30)
             try:
                 self.sftp = self.client.open_sftp()
                 self.sftp.get_channel().settimeout(10)

@@ -22,6 +22,8 @@ pytestmark = pytest.mark.contract
 @pytest.fixture
 def api(monkeypatch):
     monkeypatch.setattr(views, "_sessions", {})
+    monkeypatch.setattr(views, "_inflight_logins", 0)
+    monkeypatch.setattr(views, "_session_listeners", set())
     client = Client()
 
     def send(action, **body):
@@ -336,3 +338,176 @@ def test_assistant_ws_consumer_handles_remote_list_pull_push_close(tmp_path, mon
     assert push_msg["status"] == "ok" and push_msg["sha256"] == views._digest(payload)
     assert sent[-1] == {"type": "remote.sessions", "sessions": []}
     remote.close.assert_called_once()
+
+
+def test_parallel_logins_do_not_block_and_enforce_session_limit(api, monkeypatch):
+    import threading
+
+    monkeypatch.setattr(views.threading, "Timer", Mock())
+    slow_started = threading.Event()
+    release_slow = threading.Event()
+
+    def fake_ssh(host, **kwargs):
+        if host == "slow-host":
+            slow_started.set()
+            assert release_slow.wait(timeout=5)
+        return Mock(caps={"files": True, "exec": True}, target_label=f"root@{host}:22")
+
+    monkeypatch.setattr("iotsploit_django.tools.ssh_mgr.SessionSSH", fake_ssh)
+
+    slow_result = {}
+
+    def run_slow():
+        slow_result["res"] = views.execute_remote_action("login", {"transport": "ssh", "host": "slow-host"})
+
+    t = threading.Thread(target=run_slow)
+    t.start()
+    try:
+        assert slow_started.wait(timeout=5)
+        # Fast login must complete while slow login is still in flight.
+        fast = views.execute_remote_action("login", {"transport": "ssh", "host": "fast-host"})
+        assert fast["status"] == "ok" and "ticket" in fast
+
+        # Fill the remaining 14 slots (1 in-flight + 1 fast + 14 = 16).
+        for idx in range(14):
+            res = views.execute_remote_action("login", {"transport": "ssh", "host": f"h{idx}"})
+            assert res["status"] == "ok"
+
+        # The 17th login must be rejected with session_limit even while slow-host is still connecting.
+        overflow = views.execute_remote_action("login", {"transport": "ssh", "host": "overflow"})
+        assert overflow["status"] == "error" and overflow["error"] == "session_limit"
+    finally:
+        release_slow.set()
+        t.join(timeout=5)
+
+    assert slow_result["res"]["status"] == "ok"
+    assert views._inflight_logins == 0
+    assert len(views._sessions) == 16
+
+
+def test_multi_session_busy_isolation_close_result_and_broadcast(monkeypatch):
+    import asyncio
+
+    from iotsploit_django.websocket.ai_assistant_consumer_impl import AIAssistantConsumer
+
+    monkeypatch.setattr(views, "_sessions", {})
+    monkeypatch.setattr(views, "_inflight_logins", 0)
+    monkeypatch.setattr(views, "_session_listeners", set())
+    monkeypatch.setattr(views.threading, "Timer", Mock())
+
+    snapshots = []
+    views.add_sessions_listener(snapshots.append)
+
+    remote_a = Mock(caps={"files": True, "exec": True}, target_label="root@a:22", default_dir="/root")
+    remote_b = Mock(caps={"files": True, "exec": True}, target_label="root@b:22", default_dir="/root")
+    remote_b.execute.return_value = ("ok-b\n", "", 0)
+
+    sess_a = views.Session(remote_a, pending=False, transport_type="ssh", target_label="root@a:22")
+    sess_b = views.Session(remote_b, pending=False, transport_type="ssh", target_label="root@b:22")
+    views._sessions["sid-a"] = sess_a
+    views._sessions["sid-b"] = sess_b
+
+    # Hold sid-a lock: sid-a reports busy=True and rejects close with busy, while sid-b stays usable.
+    assert sess_a.lock.acquire(False)
+    try:
+        listed = {s["sid"]: s for s in views.list_active_sessions()}
+        assert listed["sid-a"]["busy"] is True
+        assert listed["sid-b"]["busy"] is False
+        assert isinstance(listed["sid-a"]["created_at"], float)
+
+        exec_b = views.execute_remote_action("exec", {"sid": "sid-b", "cmd": "pwd"})
+        assert exec_b["status"] == "ok" and exec_b["stdout"] == "ok-b\n"
+
+        sent = []
+
+        class FakeConsumer(AIAssistantConsumer):
+            def __init__(self):
+                self.client_key = "c1"
+                self.selected = None
+
+            async def send_json(self, content, close=False):
+                sent.append(content)
+
+        async def run_busy_close():
+            consumer = FakeConsumer()
+            await consumer.receive_json({"type": "remote.close", "request_id": "req-close-a", "sid": "sid-a"})
+
+        asyncio.run(run_busy_close())
+        close_res = next(m for m in sent if m.get("type") == "remote.close.result")
+        assert close_res["request_id"] == "req-close-a"
+        assert close_res["status"] == "error"
+        assert close_res["error"] == "busy"
+        assert "sid-a" in views._sessions
+    finally:
+        sess_a.lock.release()
+
+    # Expiring sid-a notifies listeners and closes transport.
+    sess_a.expires = 0
+    views._expire("sid-a", sess_a)
+    remote_a.close.assert_called_once()
+    assert snapshots and [s["sid"] for s in snapshots[-1]] == ["sid-b"]
+
+    # close_all_sessions closes remaining sessions and notifies listeners.
+    views.close_all_sessions()
+    remote_b.close.assert_called_once()
+    assert views._sessions == {}
+    assert snapshots[-1] == []
+
+
+def test_adb_push_stages_then_commits_and_cleans_up_on_error(tmp_path, monkeypatch):
+    manager = Mock(_adb_path="/usr/bin/adb")
+    manager.list_devices.return_value = [_ADBDevice("dev1", "device", "1", "usb")]
+    monkeypatch.setattr("iotsploit_django.tools.adb_mgr.ADB_Mgr.Instance", lambda: manager)
+
+    commands = []
+
+    def fake_run(self, *args, timeout=30):
+        commands.append(args)
+        return subprocess.CompletedProcess([], 0, b"", b"")
+
+    monkeypatch.setattr(SessionADB, "_run", fake_run)
+    src = tmp_path / "payload.bin"
+    src.write_bytes(b"hello-adb")
+
+    session = SessionADB("dev1")
+    commands.clear()
+    size, digest = session.push(str(src), "/sdcard/Download/out.bin", 1024)
+    assert size == 9
+    assert digest == views._digest(b"hello-adb")
+    push_call = next(c for c in commands if c[0] == "push")
+    assert push_call[2].startswith("/sdcard/Download/stage_")
+    mv_call = next(c for c in commands if c[0] == "shell" and "mv -f " in c[2])
+    assert push_call[2] in mv_call[2] and "/sdcard/Download/out.bin" in mv_call[2]
+
+    # When commit fails, the staged sibling is cleaned up.
+    commands.clear()
+
+    def failing_mv(self, *args, timeout=30):
+        commands.append(args)
+        if args[0] == "shell" and "mv -f " in args[2]:
+            return subprocess.CompletedProcess([], 1, b"", b"Permission denied")
+        return subprocess.CompletedProcess([], 0, b"", b"")
+
+    monkeypatch.setattr(SessionADB, "_run", failing_mv)
+    with pytest.raises(PermissionError):
+        session.push(str(src), "/sdcard/Download/out.bin", 1024)
+    assert any(c[0] == "shell" and "rm -f /sdcard/Download/stage_" in c[2] for c in commands)
+
+
+def test_assistant_system_prompt_includes_active_remote_sessions(monkeypatch):
+    from iotsploit_django.agent_runtime import providers
+
+    monkeypatch.setattr(views, "_sessions", {})
+    assert providers._system_prompt() == providers.SYSTEM
+
+    remote = Mock(caps={"files": True, "exec": True}, default_dir="/root")
+    views._sessions["sid-live-1"] = views.Session(
+        remote,
+        pending=False,
+        transport_type="ssh",
+        target_label="root@192.168.1.10:22",
+    )
+    prompt = providers._system_prompt()
+    assert "sid-live-1" in prompt
+    assert "root@192.168.1.10:22" in prompt
+    assert "reuse an existing sid" in prompt

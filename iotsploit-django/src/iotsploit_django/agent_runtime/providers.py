@@ -42,6 +42,31 @@ MAX_TOOL_ROUNDS = 8
 OPTIONAL_MCP_CONNECT_TIMEOUT_S = 4.0
 
 
+def _system_prompt():
+    """Build the API-mode system prompt, including active remote sessions when present."""
+    try:
+        from iotsploit_django.view_handlers.remote_session_views import list_active_sessions
+
+        active = list_active_sessions()
+    except Exception:
+        return SYSTEM
+    if not active:
+        return SYSTEM
+    lines = [
+        SYSTEM,
+        "",
+        "Active remote login sessions (reuse an existing sid with remote_exec/remote_list/remote_read/"
+        "remote_write/remote_pull/remote_push instead of calling remote_login again for the same target, "
+        "unless the user explicitly asks for a new session):",
+    ]
+    for item in active:
+        lines.append(
+            f"- sid={item['sid']} transport={item['transport']} target={item['target']} "
+            f"default_dir={item['default_dir']} caps={item['caps']}"
+        )
+    return "\n".join(lines)
+
+
 def _unwrap_exception_message(exc):
     sub = getattr(exc, "exceptions", None)
     if sub:
@@ -343,7 +368,7 @@ async def api_turn(session, config, emit, *, on_activity=None):
                         kwargs = {
                             "model": config.model_name,
                             "max_tokens": max_tokens,
-                            "system": SYSTEM,
+                            "system": _system_prompt(),
                             "messages": messages,
                         }
                         if anthropic_tools:
@@ -430,7 +455,7 @@ async def api_turn(session, config, emit, *, on_activity=None):
                 )
             else:
                 client = AsyncOpenAI(api_key=config.get_api_key() or "ollama", base_url=url)
-            messages = [{"role": "system", "content": SYSTEM}, *history]
+            messages = [{"role": "system", "content": _system_prompt()}, *history]
             try:
                 async with client:
                     for _ in range(MAX_TOOL_ROUNDS):
