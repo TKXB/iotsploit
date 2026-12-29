@@ -1113,9 +1113,20 @@ class SessionADB:
             raise OverflowError
         target = self._transfer_path(remote_path)
         self.check()
-        result = self._run("push", str(src_path), target, timeout=120)
-        if result.returncode != 0:
-            self._raise_adb_transfer_error(result)
+        parent_dir, _, _ = target.rpartition("/")
+        stage_prefix = f"{parent_dir}/" if parent_dir else "/"
+        stage = f"{stage_prefix}stage_{uuid.uuid4().hex}"
+        committed = False
+        try:
+            result = self._run("push", str(src_path), stage, timeout=120)
+            if result.returncode != 0:
+                self._raise_adb_transfer_error(result)
+            self._shell(f"mv -f {shlex.quote(stage)} {shlex.quote(target)}")
+            committed = True
+        finally:
+            if not committed:
+                with suppress(Exception):
+                    self._shell(f"rm -f {shlex.quote(stage)}", timeout=10)
         hasher = hashlib.sha256()
         with open(src_path, "rb") as fh:
             while chunk := fh.read(65536):

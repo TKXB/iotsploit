@@ -11,7 +11,12 @@ from iotsploit_django.agent_runtime import store
 from iotsploit_django.agent_runtime.agents import MINIMUM
 from iotsploit_django.agent_runtime.errors import BACKEND_UNREACHABLE, AssistantError
 from iotsploit_django.agent_runtime.runtime import runtime
-from iotsploit_django.view_handlers.remote_session_views import execute_remote_action, list_active_sessions
+from iotsploit_django.view_handlers.remote_session_views import (
+    add_sessions_listener,
+    execute_remote_action,
+    list_active_sessions,
+    remove_sessions_listener,
+)
 
 
 class AIAssistantConsumer(AsyncJsonWebsocketConsumer):
@@ -23,13 +28,40 @@ class AIAssistantConsumer(AsyncJsonWebsocketConsumer):
             await self.close(code=4400)
             return
         self.selected = None
+        self._loop = asyncio.get_running_loop()
+        self._remote_sessions_cb = self._schedule_remote_sessions
+        add_sessions_listener(self._remote_sessions_cb)
         await self.accept()
         await self.send_json(await runtime.discover())
         await self.send_sessions()
         await self.send_remote_sessions()
 
     async def disconnect(self, close_code):
+        cb = getattr(self, "_remote_sessions_cb", None)
+        if cb is not None:
+            remove_sessions_listener(cb)
+            self._remote_sessions_cb = None
         self.unsubscribe()
+
+    def _schedule_remote_sessions(self, snapshot):
+        loop = getattr(self, "_loop", None)
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(
+                lambda: asyncio.create_task(self._push_remote_sessions(snapshot))
+            )
+        except RuntimeError:
+            pass
+
+    async def _push_remote_sessions(self, snapshot):
+        try:
+            await self.send_json({"type": "remote.sessions", "sessions": snapshot})
+        except Exception:
+            cb = getattr(self, "_remote_sessions_cb", None)
+            if cb is not None:
+                remove_sessions_listener(cb)
+                self._remote_sessions_cb = None
 
     def unsubscribe(self):
         if getattr(self, "selected", None):
@@ -189,7 +221,17 @@ class AIAssistantConsumer(AsyncJsonWebsocketConsumer):
                 await self.send_remote_sessions()
             elif kind == "remote.close":
                 sid = data.get("sid")
-                await asyncio.to_thread(execute_remote_action, "close", {"sid": sid})
+                request_id = data.get("request_id")
+                result = await asyncio.to_thread(execute_remote_action, "close", {"sid": sid})
+                if request_id is not None:
+                    await self.send_json(
+                        {
+                            "type": "remote.close.result",
+                            "request_id": request_id,
+                            "sid": sid,
+                            **result,
+                        }
+                    )
                 await self.send_remote_sessions()
             else:
                 raise ValueError("Unknown assistant command")

@@ -23,6 +23,9 @@ async def assistant_lifespan(scope, receive, send):
             await send({"type": "lifespan.startup.complete"})
         elif message["type"] == "lifespan.shutdown":
             await runtime.close()
+            from iotsploit_django.view_handlers.remote_session_views import close_all_sessions
+
+            close_all_sessions()
             await send({"type": "lifespan.shutdown.complete"})
             return
 

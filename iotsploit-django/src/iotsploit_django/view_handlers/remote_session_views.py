@@ -46,38 +46,83 @@ class Session:
     expires: float = field(default_factory=lambda: time.monotonic() + 60)
     transport_type: str = ""
     target_label: str = ""
+    created_at: float = field(default_factory=time.time)
 
 
 _sessions = {}
 _guard = threading.Lock()
-_login_lock = threading.Lock()
+_inflight_logins = 0
+_session_listeners = set()
+
+
+def add_sessions_listener(callback):
+    with _guard:
+        _session_listeners.add(callback)
+
+
+def remove_sessions_listener(callback):
+    with _guard:
+        _session_listeners.discard(callback)
+
+
+def _notify_sessions_changed():
+    with _guard:
+        listeners = tuple(_session_listeners)
+    if not listeners:
+        return
+    snapshot = list_active_sessions()
+    for callback in listeners:
+        with suppress(Exception):
+            callback(snapshot)
+
+
+def close_all_sessions():
+    """Close and clear every live remote session (used on server shutdown)."""
+    with _guard:
+        entries = list(_sessions.values())
+        _sessions.clear()
+        for session in entries:
+            if session.timer:
+                session.timer.cancel()
+    for session in entries:
+        with suppress(Exception):
+            session.transport.close()
+    if entries:
+        _notify_sessions_changed()
 
 
 def _expire(sid, session):
+    was_active = False
     with _guard:
         if _sessions.get(sid) is not session:
             return
         delay = session.expires - time.monotonic()
         if delay <= 0 and not session.lock.locked():
             del _sessions[sid]
+            was_active = not session.pending
         else:
             timer = threading.Timer(max(1, delay), _expire, (sid, session))
             timer.daemon = True
             session.timer = timer
             timer.start()
             return
-    session.transport.close()
+    with suppress(Exception):
+        session.transport.close()
+    if was_active:
+        _notify_sessions_changed()
 
 
 def _login(body):
+    global _inflight_logins
     from iotsploit_django.tools.adb_mgr import SessionADB
     from iotsploit_django.tools.ssh_mgr import SessionSSH
 
     kind = body.pop("transport")
-    with _login_lock:
-        with _guard:
-            if len(_sessions) >= 16:
-                return {"error": "session_limit"}
+    with _guard:
+        if len(_sessions) + _inflight_logins >= 16:
+            return {"error": "session_limit"}
+        _inflight_logins += 1
+    try:
         if kind == "ssh":
             remote = SessionSSH(**body)
         elif kind == "adb":
@@ -92,8 +137,11 @@ def _login(body):
         )
         with _guard:
             _sessions[ticket] = session
-        _expire(ticket, session)
-        return {"ticket": ticket}
+    finally:
+        with _guard:
+            _inflight_logins = max(0, _inflight_logins - 1)
+    _expire(ticket, session)
+    return {"ticket": ticket}
 
 
 def _digest(data):
@@ -175,6 +223,8 @@ def list_active_sessions():
                     "default_dir": getattr(remote, "default_dir", "."),
                     "caps": dict(getattr(remote, "caps", {})),
                     "expires_in_s": max(0, int(session.expires - now)),
+                    "created_at": session.created_at,
+                    "busy": session.lock.locked(),
                 }
             )
     return result
@@ -359,7 +409,10 @@ def _dispatch(action, body):
                 session.expires = time.monotonic() + IDLE
             session.lock.release()
         if close:
-            remote.close()
+            with suppress(Exception):
+                remote.close()
+        if close or action == "open":
+            _notify_sessions_changed()
 
 
 def execute_remote_action(action, body):
