@@ -12,9 +12,11 @@ from django.views.decorators.http import require_http_methods
 from iotsploit_django.adapters.django.assistant import MCPServer
 from iotsploit_django.agent_runtime.mcp_policy import (
     MCP_SERVER_NAME,
+    MCP_TRANSPORT_HTTP,
     mcp_url,
     validate_headers,
     validate_server_name,
+    validate_server_transport,
     validate_server_url,
 )
 from iotsploit_django.agent_runtime.providers import test_mcp_server
@@ -25,6 +27,7 @@ def _serialize_builtin():
         "id": None,
         "name": MCP_SERVER_NAME,
         "url": mcp_url(),
+        "transport": MCP_TRANSPORT_HTTP,
         "headers_masked": {},
         "enabled": True,
         "builtin": True,
@@ -39,6 +42,7 @@ def _serialize_server(server):
         "id": server.id,
         "name": server.name,
         "url": server.url,
+        "transport": getattr(server, "transport", MCP_TRANSPORT_HTTP) or MCP_TRANSPORT_HTTP,
         "headers_masked": server.get_masked_headers(),
         "enabled": bool(server.enabled),
         "builtin": False,
@@ -72,9 +76,10 @@ def mcp_server_create(request):
         data = _parse_json_body(request)
         name = validate_server_name(data.get("name"))
         url = validate_server_url(data.get("url"))
+        transport = validate_server_transport(data.get("transport"))
         headers = validate_headers(data.get("headers"))
         enabled = bool(data.get("enabled", True))
-        server = MCPServer(name=name, url=url, enabled=enabled)
+        server = MCPServer(name=name, url=url, transport=transport, enabled=enabled)
         server.set_headers(headers)
         server.save()
         return JsonResponse({"success": True, "data": _serialize_server(server)}, status=201)
@@ -94,6 +99,8 @@ def mcp_server_update(request, pk):
             server.name = validate_server_name(data["name"])
         if "url" in data:
             server.url = validate_server_url(data["url"])
+        if "transport" in data:
+            server.transport = validate_server_transport(data["transport"])
         if "enabled" in data:
             server.enabled = bool(data["enabled"])
         if "headers" in data and data["headers"] is not None:
@@ -129,6 +136,7 @@ def mcp_server_test(request, pk):
     result = async_to_sync(test_mcp_server)(
         server.url,
         headers=server.get_headers(),
+        transport=getattr(server, "transport", MCP_TRANSPORT_HTTP) or MCP_TRANSPORT_HTTP,
         server_name=server.name,
     )
     return JsonResponse(result)

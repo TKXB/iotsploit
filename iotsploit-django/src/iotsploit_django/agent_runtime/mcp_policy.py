@@ -13,6 +13,9 @@ from django.conf import settings
 
 
 MCP_SERVER_NAME = "iotsploit"
+MCP_TRANSPORT_HTTP = "http"
+MCP_TRANSPORT_SSE = "sse"
+MCP_TRANSPORTS = frozenset({MCP_TRANSPORT_HTTP, MCP_TRANSPORT_SSE})
 DEFAULT_MCP_URL = "http://127.0.0.1:9900/mcp"
 QODER_MCP_BRIDGE_TOOLS = frozenset({"mcp_call", "mcp_get", "mcp_list"})
 MCP_OFFLINE_ERROR = "IoTSploit MCP server is unreachable. Start iotsploit-mcp and try again."
@@ -27,6 +30,20 @@ class MCPServerSpec:
     url: str
     headers: dict[str, str] = field(default_factory=dict)
     required: bool = False
+    transport: str = MCP_TRANSPORT_HTTP
+
+
+def validate_server_transport(transport):
+    if transport is None or transport == "":
+        return MCP_TRANSPORT_HTTP
+    if not isinstance(transport, str):
+        raise ValueError("Transport must be 'http' or 'sse'.")
+    cleaned = transport.strip().lower()
+    if not cleaned:
+        return MCP_TRANSPORT_HTTP
+    if cleaned not in MCP_TRANSPORTS:
+        raise ValueError("Transport must be 'http' or 'sse'.")
+    return cleaned
 
 
 def mcp_url():
@@ -139,7 +156,14 @@ def resolve_servers(db_servers=(), *, builtin_url=None):
             if not getattr(row, "enabled", True):
                 continue
             headers = row.get_headers() if hasattr(row, "get_headers") else {}
-            spec = MCPServerSpec(name=str(row.name), url=str(row.url), headers=dict(headers), required=False)
+            transport = validate_server_transport(getattr(row, "transport", MCP_TRANSPORT_HTTP))
+            spec = MCPServerSpec(
+                name=str(row.name),
+                url=str(row.url),
+                headers=dict(headers),
+                required=False,
+                transport=transport,
+            )
         if spec.name in seen:
             continue
         seen.add(spec.name)
@@ -154,6 +178,7 @@ def serialize_server_snapshot(servers):
         entry = {
             "name": server.name,
             "url": server.url,
+            "transport": validate_server_transport(getattr(server, "transport", MCP_TRANSPORT_HTTP)),
             "required": bool(server.required),
         }
         if server.headers:
@@ -181,11 +206,17 @@ def deserialize_server_snapshot(raw, *, fallback_url=None):
             else:
                 headers = {}
             is_builtin = name == MCP_SERVER_NAME
+            raw_transport = item.get("transport")
+            try:
+                transport = MCP_TRANSPORT_HTTP if is_builtin else validate_server_transport(raw_transport)
+            except ValueError:
+                transport = MCP_TRANSPORT_HTTP
             spec = MCPServerSpec(
                 name=name,
                 url=str(item["url"]),
                 headers=headers,
                 required=True if is_builtin else bool(item.get("required", False)),
+                transport=transport,
             )
         else:
             continue
@@ -194,7 +225,13 @@ def deserialize_server_snapshot(raw, *, fallback_url=None):
         seen.add(spec.name)
         if spec.name == MCP_SERVER_NAME:
             has_builtin = True
-            spec = MCPServerSpec(name=spec.name, url=spec.url, headers=spec.headers, required=True)
+            spec = MCPServerSpec(
+                name=spec.name,
+                url=spec.url,
+                headers=spec.headers,
+                required=True,
+                transport=MCP_TRANSPORT_HTTP,
+            )
         specs.append(spec)
     if not has_builtin:
         specs.insert(0, builtin_mcp_server(fallback_url))
@@ -203,10 +240,11 @@ def deserialize_server_snapshot(raw, *, fallback_url=None):
 
 def mcp_http_config(target=None):
     if target is None or isinstance(target, str):
-        return {"mcpServers": {MCP_SERVER_NAME: {"type": "http", "url": target or mcp_url()}}}
+        return {"mcpServers": {MCP_SERVER_NAME: {"type": MCP_TRANSPORT_HTTP, "url": target or mcp_url()}}}
     servers = {}
     for server in target:
-        entry = {"type": "http", "url": server.url}
+        transport = validate_server_transport(getattr(server, "transport", MCP_TRANSPORT_HTTP))
+        entry = {"type": transport, "url": server.url}
         if server.headers:
             entry["headers"] = dict(server.headers)
         servers[server.name] = entry

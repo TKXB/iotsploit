@@ -5,6 +5,7 @@ import uuid
 from django.db import models
 
 from iotsploit_django.agent_runtime.mcp_policy import (
+    MCP_TRANSPORT_HTTP,
     decrypt_headers,
     encrypt_headers,
     mask_headers,
@@ -14,6 +15,7 @@ from iotsploit_django.agent_runtime.mcp_policy import (
 class MCPServer(models.Model):
     name = models.CharField(max_length=48, unique=True)
     url = models.URLField(max_length=500)
+    transport = models.CharField(max_length=16, default=MCP_TRANSPORT_HTTP)
     headers_encrypted = models.TextField(blank=True, default="")
     enabled = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)

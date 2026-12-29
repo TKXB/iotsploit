@@ -1520,9 +1520,10 @@ def test_mcp_server_rest_crud_masking_and_test_endpoints(db, monkeypatch):
     # Test endpoint calls test_mcp_server with decrypted headers.
     seen = {}
 
-    async def fake_probe(url, headers=None, *, server_name=None, timeout=5.0):
+    async def fake_probe(url, headers=None, *, transport="http", server_name=None, timeout=5.0):
         seen["url"] = url
         seen["headers"] = headers
+        seen["transport"] = transport
         seen["server_name"] = server_name
         return {"success": True, "latency_ms": 12, "tool_count": 1, "tools": [{"name": "disasm", "description": ""}]}
 
@@ -1533,6 +1534,7 @@ def test_mcp_server_rest_crud_masking_and_test_endpoints(db, monkeypatch):
     assert seen == {
         "url": "http://127.0.0.1:9910/mcp",
         "headers": {"Authorization": "Bearer super-secret-value"},
+        "transport": "http",
         "server_name": "r2mcp",
     }
 
@@ -1964,6 +1966,133 @@ def test_codex_and_qoder_preserve_tool_names_when_server_matches_prefix(tmp_path
         ("tool.result", {"name": "remote_login", "output": "ok", "call_id": "m1"}),
         ("text.delta", {"text": "Done"}),
     ]
+
+
+def test_mcp_sse_transport_validation_snapshot_and_cli_config():
+    from iotsploit_django.agent_runtime import mcp_policy
+
+    assert mcp_policy.validate_server_transport(None) == "http"
+    assert mcp_policy.validate_server_transport("") == "http"
+    assert mcp_policy.validate_server_transport("HTTP") == "http"
+    assert mcp_policy.validate_server_transport("sse") == "sse"
+    with pytest.raises(ValueError, match="http"):
+        mcp_policy.validate_server_transport("stdio")
+
+    specs = [
+        mcp_policy.builtin_mcp_server("http://127.0.0.1:9900/mcp"),
+        mcp_policy.MCPServerSpec(name="frida", url="http://192.168.1.12:8765/sse", transport="sse"),
+    ]
+    snap = mcp_policy.serialize_server_snapshot(specs)
+    assert snap[0]["transport"] == "http"
+    assert snap[1]["transport"] == "sse"
+
+    restored = mcp_policy.deserialize_server_snapshot(snap)
+    assert restored[0].transport == "http"
+    assert restored[1].transport == "sse"
+
+    # Legacy snapshots without transport default to http.
+    legacy = mcp_policy.deserialize_server_snapshot(
+        [{"name": "r2mcp", "url": "http://127.0.0.1:9910/mcp", "required": False}]
+    )
+    assert [s.transport for s in legacy] == ["http", "http"]
+
+    cli_cfg = mcp_policy.mcp_http_config(restored)
+    assert cli_cfg["mcpServers"]["iotsploit"]["type"] == "http"
+    assert cli_cfg["mcpServers"]["frida"]["type"] == "sse"
+    assert cli_cfg["mcpServers"]["frida"]["url"] == "http://192.168.1.12:8765/sse"
+
+
+def test_mcp_sse_transport_client_routing(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    calls = []
+
+    @asynccontextmanager
+    async def fake_sse(url, **kwargs):
+        calls.append(("sse", url, kwargs))
+        yield object(), object()
+
+    @asynccontextmanager
+    async def fake_http(url, **kwargs):
+        calls.append(("http", url, kwargs))
+        yield object(), object(), None
+
+    class FakeClientSession:
+        def __init__(self, read, write):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def initialize(self):
+            pass
+
+        async def list_tools(self):
+            return SimpleNamespace(tools=[SimpleNamespace(name="frida_ls_devices", description="List devices")])
+
+    monkeypatch.setattr(providers, "sse_client", fake_sse)
+    monkeypatch.setattr(providers, "streamablehttp_client", fake_http)
+    monkeypatch.setattr(providers, "ClientSession", FakeClientSession)
+
+    res = asyncio.run(
+        providers.test_mcp_server(
+            "http://192.168.1.12:8765/sse",
+            headers={"Authorization": "Bearer tok"},
+            transport="sse",
+            server_name="frida",
+        )
+    )
+    assert res["success"] is True
+    assert res["tool_count"] == 1
+    assert res["tools"][0]["name"] == "frida_ls_devices"
+    assert calls == [("sse", "http://192.168.1.12:8765/sse", {"headers": {"Authorization": "Bearer tok"}})]
+
+
+def test_mcp_server_crud_persists_sse_transport(db, monkeypatch):
+    from django.test import Client
+    from iotsploit_django.adapters.django.assistant import MCPServer
+
+    MCPServer.objects.all().delete()
+    client = Client()
+    resp = client.post(
+        "/api/mcp-servers/create/",
+        data=json.dumps({"name": "frida", "url": "http://192.168.1.12:8765/sse", "transport": "sse"}),
+        content_type="application/json",
+    )
+    assert resp.status_code == 201
+    created = resp.json()["data"]
+    assert created["transport"] == "sse"
+    server_id = created["id"]
+
+    listed = client.get("/api/mcp-servers/").json()["data"]
+    by_name = {item["name"]: item for item in listed}
+    assert by_name["iotsploit"]["transport"] == "http"
+    assert by_name["frida"]["transport"] == "sse"
+
+    seen = {}
+
+    async def fake_test(url, headers=None, *, transport="http", server_name=None, timeout=5.0):
+        seen.update(url=url, transport=transport, server_name=server_name)
+        return {"success": True, "latency_ms": 12, "tool_count": 1, "tools": [{"name": "frida_ls_devices", "description": ""}]}
+
+    from iotsploit_django.view_handlers import mcp_server_views
+
+    monkeypatch.setattr(mcp_server_views, "test_mcp_server", fake_test)
+    test_resp = client.post(f"/api/mcp-servers/{server_id}/test/")
+    assert test_resp.status_code == 200
+    assert seen == {"url": "http://192.168.1.12:8765/sse", "transport": "sse", "server_name": "frida"}
+
+    upd = client.put(
+        f"/api/mcp-servers/{server_id}/update/",
+        data=json.dumps({"transport": "http"}),
+        content_type="application/json",
+    )
+    assert upd.status_code == 200
+    assert upd.json()["data"]["transport"] == "http"
+
 
 
 

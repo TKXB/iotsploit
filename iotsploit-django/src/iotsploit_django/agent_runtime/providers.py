@@ -7,6 +7,7 @@ import logging
 import time
 
 from mcp import ClientSession
+from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamablehttp_client
 
 from .errors import (
@@ -19,11 +20,14 @@ from .errors import (
 from .mcp_policy import (
     MCP_OFFLINE_ERROR,
     MCP_SERVER_NAME,
+    MCP_TRANSPORT_HTTP,
+    MCP_TRANSPORT_SSE,
     api_tool_name,
     deserialize_server_snapshot,
     format_tool_output,
     is_tool_error,
     mcp_url,
+    validate_server_transport,
 )
 
 logger = logging.getLogger(__name__)
@@ -49,11 +53,24 @@ def _unwrap_exception_message(exc):
 
 
 @asynccontextmanager
-async def _open_mcp_session(url, headers=None, *, server_name=MCP_SERVER_NAME):
+async def _open_mcp_transport(url, headers=None, *, transport=MCP_TRANSPORT_HTTP):
+    resolved_transport = validate_server_transport(transport)
     kwargs = {"headers": headers} if headers else {}
+    if resolved_transport == MCP_TRANSPORT_SSE:
+        async with sse_client(url, **kwargs) as (read, write):
+            yield read, write
+    else:
+        async with streamablehttp_client(url, **kwargs) as (read, write, _):
+            yield read, write
+
+
+@asynccontextmanager
+async def _open_mcp_session(url, headers=None, *, transport=MCP_TRANSPORT_HTTP, server_name=MCP_SERVER_NAME):
     async with AsyncExitStack() as stack:
         try:
-            read, write, _ = await stack.enter_async_context(streamablehttp_client(url, **kwargs))
+            read, write = await stack.enter_async_context(
+                _open_mcp_transport(url, headers=headers, transport=transport)
+            )
             mcp_session = await stack.enter_async_context(ClientSession(read, write))
             await mcp_session.initialize()
         except ValueError:
@@ -113,14 +130,13 @@ async def list_mcp_tool_names(url=None, *, timeout=2.0):
         return None
 
 
-async def test_mcp_server(url, headers=None, *, server_name=None, timeout=5.0):
-    """Connect to one HTTP MCP server, list its tools, and return a status dict."""
+async def test_mcp_server(url, headers=None, *, transport=MCP_TRANSPORT_HTTP, server_name=None, timeout=5.0):
+    """Connect to one HTTP/SSE MCP server, list its tools, and return a status dict."""
     started = time.monotonic()
     label = server_name or MCP_SERVER_NAME
     try:
         async def _probe():
-            kwargs = {"headers": headers} if headers else {}
-            async with streamablehttp_client(url, **kwargs) as (read, write, _), ClientSession(read, write) as session:
+            async with _open_mcp_transport(url, headers=headers, transport=transport) as (read, write), ClientSession(read, write) as session:
                 await session.initialize()
                 tools = (await session.list_tools()).tools
                 return [
@@ -191,11 +207,12 @@ async def _open_session_mcp_tools(session):
 
     async def _hold_server(server, ready_future):
         try:
-            cm = (
-                _open_mcp_session(server.url, headers=server.headers)
-                if server.headers
-                else _open_mcp_session(server.url)
-            )
+            open_kwargs = {}
+            if server.headers:
+                open_kwargs["headers"] = server.headers
+            if getattr(server, "transport", MCP_TRANSPORT_HTTP) != MCP_TRANSPORT_HTTP:
+                open_kwargs["transport"] = server.transport
+            cm = _open_mcp_session(server.url, **open_kwargs)
             async with cm as mcp_session:
                 tools = (await mcp_session.list_tools()).tools
                 if not ready_future.done():
