@@ -1,5 +1,3 @@
-from iotsploit_django.tools.sat_utils import *
-
 from importlib.metadata import version as package_version
 
 from django.conf import settings

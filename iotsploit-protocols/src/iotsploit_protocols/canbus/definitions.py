@@ -18,7 +18,7 @@ here would produce a second answer to the same question.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 #: Frame ids wider than these cannot be put on a wire. Standard CAN carries an
 #: 11-bit identifier and extended CAN a 29-bit one.
@@ -246,7 +246,3 @@ def frame_id_is_valid(frame_id: int, is_extended: bool) -> bool:
     if not isinstance(frame_id, int) or isinstance(frame_id, bool) or frame_id < 0:
         return False
     return frame_id <= (MAX_EXTENDED_FRAME_ID if is_extended else MAX_STANDARD_FRAME_ID)
-
-
-def signals_by_name(signals: Sequence[SignalDefinition]) -> Dict[str, SignalDefinition]:
-    return {signal.name: signal for signal in signals}

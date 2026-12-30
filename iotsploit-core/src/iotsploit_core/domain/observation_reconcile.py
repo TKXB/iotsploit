@@ -263,11 +263,6 @@ def _doip_address(host: Any, port: Any, logical_address: Any) -> tuple[str, int,
     return host.strip().casefold(), port, logical_address
 
 
-def resolve_scan_bus_id(target: Optional[Mapping[str, Any]], scope_key: str) -> Optional[str]:
-    """Resolve the configured target `bus_id` for a single `scope_key`."""
-    return _TargetFacetIndex(target).resolve_bus_id(scope_key)
-
-
 def reconcile_observations(
     target: Optional[Mapping[str, Any]],
     records: Sequence[ObservationRecord],

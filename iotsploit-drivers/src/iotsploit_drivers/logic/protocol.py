@@ -509,15 +509,3 @@ class AsyncReadSerial(Thread):
             combined += byte_chunks[x]
 
         return combined
-
-def convert_sec_to_relevant_time(seconds):
-    """Convert seconds to appropriate time unit format"""
-    units = 0
-    # last item is 's' to account for seconds == 0
-    unit_names = ['s', 'ms', 'us', 'ns', 'ps', 's']
-
-    while int(seconds) == 0 and units < (len(unit_names) - 1):
-        seconds *= 1000
-        units += 1
-
-    return '{:.2f} '.format(seconds) + unit_names[units]

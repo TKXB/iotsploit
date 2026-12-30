@@ -2,14 +2,13 @@
 IoT Fuzzer Django Models (Adapter Layer)
 
 NOTE:
-- This module is Django-specific infrastructure (ORM + admin classes).
+- This module is Django-specific infrastructure (ORM models).
 - It is intentionally placed under `iotsploit_django.adapters.django.*` to respect
   Ports & Adapters boundaries (core must not depend on it).
 - The app label remains `iotsploit_django` because this module lives under the
   `iotsploit_django` package which is in INSTALLED_APPS, so existing migrations keep working.
 """
 
-from django.contrib import admin
 from django.core.exceptions import ValidationError
 from django.db import models
 from django.utils import timezone
@@ -748,81 +747,3 @@ class LiveLog(models.Model):
     def is_error(self):
         """Check if log entry is an error"""
         return self.level in ["error", "critical"]
-
-
-# -------------------- Admin configurations (still Django adapter) --------------------
-
-
-class FuzzingCampaignAdmin(admin.ModelAdmin):
-    list_display = ["id", "name", "status", "protocol_type", "total_cases", "created_at"]
-    list_filter = ["status", "protocol_type"]
-    search_fields = ["name", "description"]
-    readonly_fields = ["created_at", "started_at", "completed_at"]
-
-
-class TestGroupAdmin(admin.ModelAdmin):
-    list_display = ["id", "name", "campaign", "priority", "enabled", "total_cases"]
-    list_filter = ["priority", "enabled", "protocol_type"]
-    search_fields = ["name", "description"]
-
-
-class ProtocolConfigurationAdmin(admin.ModelAdmin):
-    list_display = ["id", "protocol_type"]
-    list_filter = ["protocol_type"]
-
-
-class FrameFieldAdmin(admin.ModelAdmin):
-    list_display = ["id", "field_name", "test_case", "field_type", "field_order"]
-    list_filter = ["field_type", "is_required"]
-    search_fields = ["field_name", "field_id"]
-    ordering = ["test_case", "field_order"]
-
-
-class FuzzingRuleAdmin(admin.ModelAdmin):
-    list_display = ["id", "rule_name", "test_case", "target_type", "strategy", "enabled"]
-    list_filter = ["target_type", "strategy", "enabled"]
-    search_fields = ["rule_name", "description"]
-    ordering = ["test_case", "-priority"]
-
-
-class TestCaseAdmin(admin.ModelAdmin):
-    list_display = ["id", "name", "group", "priority", "enabled", "execution_count", "last_result"]
-    list_filter = ["priority", "enabled", "last_result"]
-    search_fields = ["name", "description"]
-    readonly_fields = ["created_at", "last_executed", "execution_count"]
-
-
-class FuzzingResultAdmin(admin.ModelAdmin):
-    list_display = ["id", "campaign", "test_case", "status", "executed_at"]
-    list_filter = ["status", "crashed"]
-    search_fields = ["payload_hex", "response_hex"]
-    readonly_fields = ["executed_at"]
-
-
-class ConfigTemplateAdmin(admin.ModelAdmin):
-    list_display = ["id", "name", "category", "is_default", "usage_count", "created_at"]
-    list_filter = ["category", "is_default"]
-    search_fields = ["name", "description"]
-    readonly_fields = ["created_at", "usage_count"]
-
-
-class IoTConfigurationAdmin(admin.ModelAdmin):
-    list_display = ["id", "name", "protocol_type", "generator_type", "is_active", "updated_at"]
-    list_filter = ["protocol_type", "generator_type", "is_active"]
-    search_fields = ["name", "description"]
-    readonly_fields = ["created_at", "updated_at"]
-    fieldsets = (
-        ("Basic Information", {"fields": ("name", "description", "is_active")}),
-        ("Protocol Configuration", {"fields": ("protocol_type", "protocol_settings")}),
-        ("Fuzzing Engine", {"fields": ("generator_type", "generator_settings")}),
-        ("Test Campaign", {"fields": ("campaign_settings",)}),
-        ("Monitoring", {"fields": ("monitoring_settings",)}),
-        ("Metadata", {"fields": ("created_at", "updated_at"), "classes": ("collapse",)}),
-    )
-
-
-class LiveLogAdmin(admin.ModelAdmin):
-    list_display = ["id", "timestamp", "level", "category", "source", "message"]
-    list_filter = ["level", "category", "source"]
-    search_fields = ["message", "source"]
-    readonly_fields = ["timestamp"]

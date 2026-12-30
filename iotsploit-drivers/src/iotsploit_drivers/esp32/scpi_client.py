@@ -1,5 +1,4 @@
 import abc
-import socket
 import time
 
 try:
@@ -28,37 +27,6 @@ class ScpiTransport(abc.ABC):
     @abc.abstractmethod
     def close(self):
         pass
-
-
-class ScpiTcpTransport(ScpiTransport):
-    def __init__(self, ip: str, port: int, timeout: float = 5.0):
-        self.ip = ip
-        self.port = port
-        self.timeout = timeout
-        self.sock = None
-
-    def connect(self):
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.settimeout(self.timeout)
-        self.sock.connect((self.ip, self.port))
-
-    def write(self, data: bytes) -> int:
-        if not self.sock:
-            raise ConnectionError("TCP socket is not connected")
-        return self.sock.send(data)
-
-    def read(self, bufsize: int = 1024) -> bytes:
-        if not self.sock:
-            raise ConnectionError("TCP socket is not connected")
-        return self.sock.recv(bufsize)
-
-    def flush(self):
-        pass
-
-    def close(self):
-        if self.sock:
-            self.sock.close()
-            self.sock = None
 
 
 class ScpiSerialTransport(ScpiTransport):

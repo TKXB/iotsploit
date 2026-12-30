@@ -1256,12 +1256,6 @@ def get_tool_manager() -> ToolManager:
     return get_tool_manager._instance
 
 
-def reset_tool_manager() -> None:
-    """Reset the singleton ToolManager instance (primarily for tests)."""
-    if hasattr(get_tool_manager, "_instance"):
-        delattr(get_tool_manager, "_instance")
-
-
 def execute_tool(tool_name: str, args: List[str], **kwargs) -> ExecutionResult:
     """Execute a tool using the default tool manager."""
     return get_tool_manager().execute(tool_name, args, **kwargs)

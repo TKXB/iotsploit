@@ -10,7 +10,6 @@ import socket
 import struct
 import time
 import binascii
-from iotsploit_django.tools.sat_utils import *
 from iotsploit_django.tools.device_info import DeviceInfo
 from iotsploit_priv import PrivilegedHelperError, call as privileged_call
 

@@ -41,7 +41,6 @@ iotsploit-cli = { path = "iotsploit-cli", develop = true }
 # AI and MCP dependencies
 openai = "^1.35.0"
 anthropic = "^0.28.0"
-google-generativeai = "^0.7.0"
 mcp = "^1.9.4"
 nest-asyncio = "^1.6.0"
 # ... (other dependencies)
