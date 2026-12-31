@@ -23,7 +23,6 @@ from .exceptions import (
     user_cancel,
     user_confirm,
 )
-from .result import IotsResult
 from .helpers import as_bool, as_number, sleep, format_duration
 
 __all__ = [
@@ -40,8 +39,6 @@ __all__ = [
     "fail",
     "user_cancel",
     "user_confirm",
-    # result
-    "IotsResult",
     # helpers
     "sleep",
     "format_duration",

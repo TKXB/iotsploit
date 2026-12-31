@@ -10,7 +10,6 @@ from iotsploit_django.view_handlers.ai_model_views import (
     ai_model_test_connection,
     ai_model_update,
     ai_provider_list,
-    ai_template_list,
 )
 from iotsploit_django.view_handlers.mcp_server_views import (
     mcp_server_builtin_test,
@@ -32,7 +31,6 @@ urlpatterns = [
     path("ai-models/<int:pk>/set-default/", ai_model_set_default, name="ai_model_set_default"),
     path("ai-models/providers/", ai_provider_list, name="ai_provider_list"),
     path("ai-models/fetch-models/", ai_fetch_models, name="ai_fetch_models"),
-    path("ai-templates/", ai_template_list, name="ai_template_list"),
     path("mcp-servers/", mcp_server_list, name="mcp_server_list"),
     path("mcp-servers/create/", mcp_server_create, name="mcp_server_create"),
     path("mcp-servers/builtin/test/", mcp_server_builtin_test, name="mcp_server_builtin_test"),

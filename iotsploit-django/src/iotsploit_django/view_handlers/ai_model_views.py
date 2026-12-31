@@ -5,7 +5,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction
-from ..models.AIModel_Model import AIModelConfig, AIModelTemplate, AIModelProvider
+from ..models.AIModel_Model import AIModelConfig, AIModelProvider
 from ..tools.xlogger import xlog
 
 logger = xlog.get_logger('ai_model_views')
@@ -376,41 +376,6 @@ def ai_model_set_default(request, pk):
         }, status=404)
     except Exception as e:
         logger.error(f"Error setting default AI model: {str(e)}")
-        return JsonResponse({
-            'success': False,
-            'error': str(e)
-        }, status=500)
-
-@csrf_exempt
-@require_http_methods(["GET"])
-def ai_template_list(request):
-    """List all AI model templates"""
-    try:
-        templates = AIModelTemplate.objects.all().order_by('provider', 'name')
-        data = []
-        
-        for template in templates:
-            data.append({
-                'id': template.id,
-                'name': template.name or '',
-                'provider': template.provider or '',
-                'default_api_url': template.default_api_url or '',
-                'supported_models': template.supported_models or [],
-                'required_fields': template.required_fields or [],
-                'optional_fields': template.optional_fields or [],
-                'description': template.description or '',
-                'documentation_url': template.documentation_url or '',
-            })
-        
-        response_data = {
-            'success': True,
-            'data': data,
-            'count': len(data)
-        }
-        logger.info(f"AI Template List Response: {response_data}")
-        return JsonResponse(response_data)
-    except Exception as e:
-        logger.error(f"Error listing AI templates: {str(e)}")
         return JsonResponse({
             'success': False,
             'error': str(e)

@@ -3,7 +3,7 @@ Deprecated: 请使用 iotsploit_core.utils
 
 此模块保留用于向后兼容（Django 内部及部分插件仍在 import）。
 新代码建议直接使用：
-    from iotsploit_core.utils import IotsException, IotsErrorCode, IotsResult, abort, fail
+    from iotsploit_core.utils import IotsException, IotsErrorCode, abort, fail
 """
 
 from __future__ import annotations
@@ -57,11 +57,11 @@ def raise_err(err_msg: str) -> None:
 
 def raise_ok(err_msg: str) -> None:
     """
-    Deprecated: 推荐用返回值表示成功（IotsResult.ok）。
+    Deprecated: 推荐直接用返回值表示成功。
     兼容：仍保留“抛异常表示成功/确认”的历史行为。
     """
 
-    warnings.warn("raise_ok is deprecated, use IotsResult.ok() instead", DeprecationWarning, stacklevel=2)
+    warnings.warn("raise_ok is deprecated, return a value instead", DeprecationWarning, stacklevel=2)
     raise SAT_Exception(1, err_msg)
 
 

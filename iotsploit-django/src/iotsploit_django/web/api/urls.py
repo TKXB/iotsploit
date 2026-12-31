@@ -12,7 +12,6 @@ urlpatterns = [
     path("", include("iotsploit_django.web.api.ai_urls")),
     path("", include("iotsploit_django.web.api.console_logs_urls")),
     path("", include("iotsploit_django.web.api.devices_urls")),
-    path("", include("iotsploit_django.web.api.vehicle_urls")),
     path("", include("iotsploit_django.web.api.targets_urls")),
     path("", include("iotsploit_django.web.api.observations_urls")),
     path("", include("iotsploit_django.web.api.plugins_urls")),

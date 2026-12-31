@@ -40,10 +40,6 @@
     "pattern": "ai-models/providers/"
   },
   {
-    "name": "ai_template_list",
-    "pattern": "ai-templates/"
-  },
-  {
     "name": "cleanup_devices",
     "pattern": "cleanup_devices/"
   },
@@ -80,12 +76,28 @@
     "pattern": "delete_group/"
   },
   {
+    "name": "delete_observation_facts",
+    "pattern": "delete_observation_facts/"
+  },
+  {
     "name": "delete_target",
     "pattern": "delete_target/"
   },
   {
     "name": "device_info",
     "pattern": "device_info/"
+  },
+  {
+    "name": "connect_device",
+    "pattern": "devices/<str:driver_name>/<str:device_id>/connect/"
+  },
+  {
+    "name": "disconnect_device",
+    "pattern": "devices/<str:driver_name>/<str:device_id>/disconnect/"
+  },
+  {
+    "name": "device_state",
+    "pattern": "devices/<str:driver_name>/<str:device_id>/state/"
   },
   {
     "name": "disable_driver",
@@ -158,6 +170,10 @@
   {
     "name": "get_target_types",
     "pattern": "get_target_types/"
+  },
+  {
+    "name": "health",
+    "pattern": "health/"
   },
   {
     "name": "identify_can_bus",
@@ -280,6 +296,22 @@
     "pattern": "iot-fuzzer/management/test-groups/update/<int:group_id>/"
   },
   {
+    "name": "iot_fuzzer_list_monitors",
+    "pattern": "iot-fuzzer/monitors/"
+  },
+  {
+    "name": "iot_fuzzer_check_monitor",
+    "pattern": "iot-fuzzer/monitors/<str:kind>/check/"
+  },
+  {
+    "name": "iot_fuzzer_describe_monitor",
+    "pattern": "iot-fuzzer/monitors/<str:kind>/describe/"
+  },
+  {
+    "name": "iot_fuzzer_check_mcu_core",
+    "pattern": "iot-fuzzer/monitors/mcu-core/check/"
+  },
+  {
     "name": "iot_fuzzer_results_charts",
     "pattern": "iot-fuzzer/results/analysis/charts/"
   },
@@ -380,8 +412,28 @@
     "pattern": "list_urls/"
   },
   {
-    "name": "ota_info",
-    "pattern": "ota_info/"
+    "name": "mcp_server_list",
+    "pattern": "mcp-servers/"
+  },
+  {
+    "name": "mcp_server_delete",
+    "pattern": "mcp-servers/<int:pk>/delete/"
+  },
+  {
+    "name": "mcp_server_test",
+    "pattern": "mcp-servers/<int:pk>/test/"
+  },
+  {
+    "name": "mcp_server_update",
+    "pattern": "mcp-servers/<int:pk>/update/"
+  },
+  {
+    "name": "mcp_server_builtin_test",
+    "pattern": "mcp-servers/builtin/test/"
+  },
+  {
+    "name": "mcp_server_create",
+    "pattern": "mcp-servers/create/"
   },
   {
     "name": "get_plugin_execution",
@@ -396,6 +448,10 @@
     "pattern": "plugin-executions/<uuid:execution_id>/inputs/<uuid:request_id>/answer/"
   },
   {
+    "name": "list_active_plugin_executions",
+    "pattern": "plugin-executions/active/"
+  },
+  {
     "name": "list_pending_input_requests",
     "pattern": "plugin-executions/pending/"
   },
@@ -406,6 +462,26 @@
   {
     "name": "list_enabled_plugin_groups",
     "pattern": "plugin_groups/enabled/"
+  },
+  {
+    "name": "list_plugin_packages",
+    "pattern": "plugin_packages/"
+  },
+  {
+    "name": "detail_plugin_package",
+    "pattern": "plugin_packages/<slug:package_id>/"
+  },
+  {
+    "name": "uninstall_plugin_package",
+    "pattern": "plugin_packages/<slug:package_id>/uninstall/"
+  },
+  {
+    "name": "install_plugin_wheel",
+    "pattern": "plugin_packages/install/"
+  },
+  {
+    "name": "review_plugin_wheel",
+    "pattern": "plugin_packages/review/"
   },
   {
     "name": "plugin_paths",
@@ -462,10 +538,6 @@
   {
     "name": "set_log_level",
     "pattern": "set_log_level/"
-  },
-  {
-    "name": "stop_plugin_async",
-    "pattern": "stop_plugin_async/"
   },
   {
     "name": "get_system_health",

@@ -2,6 +2,7 @@
 import os
 import sys
 import time
+import logging
 import importlib
 import inspect
 import argparse
@@ -112,12 +113,27 @@ from iotsploit_django.adapters.django.target_models import TargetManager
 from iotsploit_core.domain.target import Vehicle
 from iotsploit_django.composition_root.wiring import get_exploit_plugin_manager
 from iotsploit_django.tools.env_mgr import Env_Mgr
-from iotsploit_django.tools.report_mgr import Report_Mgr
 from iotsploit_django.tools.xlogger import xlog as logger
 from iotsploit_core.core.interaction_binding import bind_interaction
 from iotsploit_cli.interaction_console import ConsoleInteractionAdapter
 from iotsploit_cli.plugin_log_console import console_plugin_logs
 from iotsploit_core.utils import iots_logger
+
+_root_console_handler: logging.Handler | None = None
+
+
+def _init_root_console_logging() -> None:
+    """Attach the shell's console handler to the root logger once."""
+    global _root_console_handler
+    if _root_console_handler is not None:
+        return
+    handler = logging.StreamHandler()
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s | %(levelname)s | %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    )
+    logging.getLogger().addHandler(handler)
+    _root_console_handler = handler
+
 
 def global_exception_handler(exctype, value, traceback):
     logger.error("Unhandled exception", exc_info=(exctype, value, traceback))
@@ -381,7 +397,7 @@ def main():
     logger.set_format(selected_log_format)
 
     shell = SAT_Shell()
-    Report_Mgr.Instance().log_init()
+    _init_root_console_logging()
     Env_Mgr.Instance().set("SAT_RUN_IN_SHELL", True)
 
     # Register OS signal + atexit handlers in the entrypoint so that unexpected exits

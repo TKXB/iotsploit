@@ -648,60 +648,6 @@ def execute_plugin_async(request):
             "message": f"Error executing async plugin: {str(e)}"
         }, status=500)
 
-@csrf_exempt
-def stop_plugin_async(request):
-    """
-    POST
-    Stop an async plugin execution by task ID
-    """
-    if request.method != 'POST':
-        return JsonResponse({
-            "status": "error",
-            "message": "Only POST method is allowed"
-        }, status=405)
-
-    try:
-        data = json.loads(request.body)
-        task_id = data.get('task_id')
-
-        if not task_id:
-            return JsonResponse({
-                "status": "error",
-                "message": "Task ID is required"
-            }, status=400)
-
-        from django.conf import settings
-        from iotsploit_django.adapters.django.interaction import service
-        from iotsploit_django.adapters.django.interaction.models import PluginExecution
-
-        execution = PluginExecution.objects.filter(execution_id=task_id).first()
-        if execution is None:
-            return JsonResponse({
-                "status": "error",
-                "message": f"Task {task_id} not found",
-            }, status=404)
-        if not service.cancel_execution(task_id):
-            return JsonResponse({
-                "status": "error",
-                "message": f"Task {task_id} has already finished",
-            }, status=409)
-        if settings.IOTSPLOIT_RUNTIME == "distributed" and execution.celery_task_id:
-            from iotsploit_django.tasks.celery_app import app
-
-            app.control.revoke(execution.celery_task_id, terminate=True)
-
-        return JsonResponse({
-            "status": "success",
-            "message": f"Task {task_id} stopped successfully"
-        })
-
-    except Exception as e:
-        logger.error(f"Error stopping async plugin: {str(e)}")
-        return JsonResponse({
-            "status": "error",
-            "message": f"Error stopping async plugin: {str(e)}"
-        }, status=500)
-
 def list_device_commands(request, device_name):
     """
     GET
