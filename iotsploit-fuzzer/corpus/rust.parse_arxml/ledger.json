@@ -1,8 +1,8 @@
 {
   "ledger_version": 1,
   "target": "rust.parse_arxml",
-  "fingerprint": "7c2b44af7f26dc73",
-  "updated": "2026-11-11T14:06:28+00:00",
+  "fingerprint": "5ff380ffd5902336",
+  "updated": "2026-12-31T10:27:23+00:00",
   "entries": {
     "000cab2afd97e574": {
       "signature": "reject|RustParserError|native document parser rejected file||",

@@ -2,7 +2,7 @@
   "ledger_version": 1,
   "target": "plugins.format_result",
   "fingerprint": "903e39f8d63a055b",
-  "updated": "2026-09-20T04:44:06+00:00",
+  "updated": "2026-12-31T10:27:48+00:00",
   "entries": {
     "109f563f676a4c22": {
       "signature": "accept|||dict[few]<dict[1],none,str[tens]>|",
@@ -38,12 +38,6 @@
       "signature": "accept|||dict[1]<str[many]>|",
       "kind": "accept",
       "first_seen": "20260920T044347Z",
-      "edge_of": ""
-    },
-    "24c3cf173e34788f": {
-      "signature": "accept|||dict[few]<bool,none,str[few]>|",
-      "kind": "accept",
-      "first_seen": "20260920T044226Z",
       "edge_of": ""
     },
     "271b14138ca15be9": {
@@ -98,6 +92,12 @@
       "signature": "accept|||dict[1]<str[tens]>|",
       "kind": "accept",
       "first_seen": "20260920T044347Z",
+      "edge_of": ""
+    },
+    "5be52deda80ae53f": {
+      "signature": "accept|||dict[few]<bool,none,str[few]>|",
+      "kind": "accept",
+      "first_seen": "20261231T102748Z",
       "edge_of": ""
     },
     "66eb5b079d2bda0f": {

@@ -2,7 +2,7 @@
   "ledger_version": 1,
   "target": "canbus.scan_log",
   "fingerprint": "2234c1f04c6a56a8",
-  "updated": "2026-09-20T03:41:50+00:00",
+  "updated": "2026-12-31T10:27:22+00:00",
   "entries": {
     "003dae44af2763ad": {
       "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[0],channels_present=set[few],first_timestamp=num[many])|",
@@ -17,8 +17,8 @@
       "edge_of": ""
     },
     "01d90f157a433379": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[few],channels_present=set[1],first_timestamp=num[hundreds])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -41,8 +41,8 @@
       "edge_of": ""
     },
     "099f3dab14ea0202": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[tens],channels_present=set[1],first_timestamp=num[0])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log move backwards frame replay requires order||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -71,8 +71,8 @@
       "edge_of": ""
     },
     "0ec2ad81b3738c60": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[hundreds],error_frames=num[0],unparsable_lines=num[0],channels_present=set[few],first_timestamp=num[many])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -113,8 +113,8 @@
       "edge_of": ""
     },
     "165f782ed0816419": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[few],channels_present=set[1],first_timestamp=num[hundreds])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -125,8 +125,8 @@
       "edge_of": ""
     },
     "1b82863a70f2127d": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[0],channels_present=set[few],first_timestamp=num[1])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -173,14 +173,14 @@
       "edge_of": ""
     },
     "264edb788fa9b965": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[hundreds],channels_present=set[few],first_timestamp=num[many])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log move backwards frame replay requires order||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
     "26f8e4e8b4b2f543": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[few],channels_present=set[1],first_timestamp=num[many])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -209,8 +209,8 @@
       "edge_of": ""
     },
     "3230d22b67573bc7": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[few],channels_present=set[1],first_timestamp=num[tens])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -239,14 +239,14 @@
       "edge_of": ""
     },
     "378dcc97966c83c3": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[hundreds],channels_present=set[1],first_timestamp=num[hundreds])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260919T221512Z",
       "edge_of": ""
     },
     "393daceac345e0a8": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[hundreds],channels_present=set[few],first_timestamp=num[hundreds])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -317,8 +317,8 @@
       "edge_of": ""
     },
     "48f92103aa866b9f": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[hundreds],channels_present=set[few],first_timestamp=num[hundreds])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -341,8 +341,8 @@
       "edge_of": ""
     },
     "50a27464fae519b0": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[few],channels_present=set[1],first_timestamp=num[hundreds])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -353,8 +353,8 @@
       "edge_of": ""
     },
     "541bed755f447bc9": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[hundreds],channels_present=set[1],first_timestamp=num[hundreds])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -377,8 +377,8 @@
       "edge_of": ""
     },
     "560334fcca444312": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[1],channels_present=set[1],first_timestamp=num[1])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -407,8 +407,8 @@
       "edge_of": ""
     },
     "591523fbf1a5c678": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[0],channels_present=set[1],first_timestamp=num[hundreds])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260919T153834Z",
       "edge_of": ""
     },
@@ -443,8 +443,8 @@
       "edge_of": ""
     },
     "5cb8527cdf6df5a6": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[1],channels_present=set[few],first_timestamp=num[many])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards frame replay requires||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -461,8 +461,8 @@
       "edge_of": ""
     },
     "5f35e01d8b1af382": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[1],channels_present=set[few],first_timestamp=num[1])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -485,8 +485,8 @@
       "edge_of": ""
     },
     "6348c68d826520df": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[tens],channels_present=set[few],first_timestamp=num[hundreds])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log move backwards frame replay requires order||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -503,8 +503,8 @@
       "edge_of": ""
     },
     "67ec27f3b49c137a": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[1],channels_present=set[1],first_timestamp=num[many])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log move backwards frame replay requires order||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -527,8 +527,8 @@
       "edge_of": ""
     },
     "6cc93c2bf63d77fb": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[0],channels_present=set[few],first_timestamp=num[hundreds])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260919T221512Z",
       "edge_of": ""
     },
@@ -575,8 +575,8 @@
       "edge_of": ""
     },
     "7c5b3afbda78e137": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[few],channels_present=set[few],first_timestamp=num[1])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log move backwards frame replay requires order||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -587,8 +587,8 @@
       "edge_of": ""
     },
     "7d371d20e519338f": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[0],channels_present=set[1],first_timestamp=num[hundreds])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260919T153834Z",
       "edge_of": ""
     },
@@ -599,8 +599,8 @@
       "edge_of": ""
     },
     "814c3cce052f2ea2": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[hundreds],error_frames=num[0],unparsable_lines=num[many],channels_present=set[1],first_timestamp=num[0])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log move backwards frame replay requires order||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -611,14 +611,14 @@
       "edge_of": ""
     },
     "83aebd820916826a": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[0],channels_present=set[few],first_timestamp=num[0])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
     "85ea745bb11f8d37": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[0],channels_present=set[few],first_timestamp=num[hundreds])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260919T221512Z",
       "edge_of": ""
     },
@@ -635,8 +635,8 @@
       "edge_of": ""
     },
     "868fe160c422c18e": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[many],channels_present=set[few],first_timestamp=num[0])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log move backwards frame replay requires order||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -677,8 +677,8 @@
       "edge_of": ""
     },
     "8d82271498473004": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[0],channels_present=set[1],first_timestamp=num[hundreds])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260919T153834Z",
       "edge_of": ""
     },
@@ -689,8 +689,8 @@
       "edge_of": ""
     },
     "909b664c5657f383": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[0],channels_present=set[few],first_timestamp=num[1])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -719,8 +719,8 @@
       "edge_of": ""
     },
     "9e464b102e548e91": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[hundreds],channels_present=set[few],first_timestamp=num[hundreds])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -737,14 +737,14 @@
       "edge_of": ""
     },
     "a4931c46994ddf49": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[1],channels_present=set[1],first_timestamp=num[hundreds])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260919T221512Z",
       "edge_of": ""
     },
     "a50169cc4e9be1e6": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[few],channels_present=set[few],first_timestamp=num[1])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260919T221512Z",
       "edge_of": ""
     },
@@ -755,8 +755,8 @@
       "edge_of": ""
     },
     "a8ceb4509e8311a1": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[hundreds],channels_present=set[1],first_timestamp=num[hundreds])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -779,8 +779,8 @@
       "edge_of": ""
     },
     "ac5c752e4c8c9614": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[tens],channels_present=set[1],first_timestamp=num[many])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log move backwards frame replay requires order||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -815,8 +815,8 @@
       "edge_of": ""
     },
     "b2a6e152ce820720": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[tens],channels_present=set[1],first_timestamp=num[hundreds])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -827,8 +827,8 @@
       "edge_of": ""
     },
     "b8025e0319317dfd": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[0],channels_present=set[few],first_timestamp=num[1])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -845,8 +845,8 @@
       "edge_of": ""
     },
     "bd2eee642577d21c": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[tens],channels_present=set[1],first_timestamp=num[hundreds])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -893,8 +893,8 @@
       "edge_of": ""
     },
     "c77ad3176db0418e": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[tens],channels_present=set[1],first_timestamp=num[many])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log move backwards frame replay requires order||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -911,20 +911,20 @@
       "edge_of": ""
     },
     "ce6bc332dd0ecfac": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[few],channels_present=set[few],first_timestamp=num[hundreds])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
     "ce7b418884e0d6a1": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[few],channels_present=set[few],first_timestamp=num[hundreds])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
     "d0956080545ce09b": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[tens],channels_present=set[1],first_timestamp=num[hundreds])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260920T025306Z",
       "edge_of": ""
     },
@@ -1001,8 +1001,8 @@
       "edge_of": ""
     },
     "de8124bb43036987": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[1],channels_present=set[1],first_timestamp=num[hundreds])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260919T221512Z",
       "edge_of": ""
     },
@@ -1133,8 +1133,8 @@
       "edge_of": ""
     },
     "f51d8251e77c155d": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[1],channels_present=set[1],first_timestamp=num[hundreds])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260919T221512Z",
       "edge_of": ""
     },
@@ -1199,8 +1199,8 @@
       "edge_of": ""
     },
     "fffe6a85a79a34e5": {
-      "signature": "accept|||LogReadStats(format=str[few],frames=num[few],error_frames=num[0],unparsable_lines=num[0],channels_present=set[few],first_timestamp=num[hundreds])|",
-      "kind": "accept",
+      "signature": "reject|CanLogError|can log timestamps move backwards at frame replay||",
+      "kind": "reject",
       "first_seen": "20260919T221512Z",
       "edge_of": ""
     }

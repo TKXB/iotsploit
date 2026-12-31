@@ -983,7 +983,13 @@ for _target in (
         name="plugins.format_result",
         adapter=f"{_HERE}:format_result",
         declared=(),
-        seeds=(_RESULT_SEED, b'{"message": "plain"}', b"null", b"[]"),
+        seeds=(
+            _RESULT_SEED,
+            b'{"success": true, "message": "done", "provenance": "done"}',
+            b'{"message": "plain"}',
+            b"null",
+            b"[]",
+        ),
     ),
 ):
     register(_target)
