@@ -17,6 +17,7 @@ from iotsploit_django.agent_runtime.proxy_policy import (
     has_masked_credentials,
     mask_proxy_url,
     proxy_discovery_summary,
+    sanitize_proxy_error_text,
     test_proxy_connection,
     validate_no_proxy,
     validate_proxy_url,
@@ -141,7 +142,7 @@ def assistant_proxy_config(request):
         row.save()
         return JsonResponse({"success": True, "data": _serialize_config(row)})
     except ValueError as exc:
-        return JsonResponse({"success": False, "error": str(exc)}, status=400)
+        return JsonResponse({"success": False, "error": sanitize_proxy_error_text(str(exc))}, status=400)
 
 
 @csrf_exempt
@@ -176,4 +177,4 @@ def assistant_proxy_test(request):
         result = async_to_sync(test_proxy_connection)(http_proxy, https_proxy, test_url=test_url)
         return JsonResponse(result)
     except ValueError as exc:
-        return JsonResponse({"success": False, "error": str(exc)}, status=400)
+        return JsonResponse({"success": False, "error": sanitize_proxy_error_text(str(exc))}, status=400)

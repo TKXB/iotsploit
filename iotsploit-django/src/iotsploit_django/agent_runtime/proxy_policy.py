@@ -125,9 +125,20 @@ def _parse_proxy_url(cleaned: str, *, field_name: str = "Proxy URL"):
             f"{field_name} cannot include a path, query, or fragment. "
             "Percent-encode reserved characters (such as '#', '?', '/', '@') in credentials."
         )
-    parsed = urlparse(cleaned)
+    try:
+        parsed = urlparse(cleaned)
+    except ValueError as exc:
+        raise ValueError(
+            f"{field_name} must be a valid http://, https://, socks5://, or socks5h:// URL."
+        ) from exc
     scheme = (parsed.scheme or "").lower()
-    if scheme not in PROXY_SCHEMES or not parsed.hostname:
+    try:
+        hostname = parsed.hostname
+    except ValueError as exc:
+        raise ValueError(
+            f"{field_name} must be a valid http://, https://, socks5://, or socks5h:// URL."
+        ) from exc
+    if scheme not in PROXY_SCHEMES or not hostname:
         raise ValueError(
             f"{field_name} must be a valid http://, https://, socks5://, or socks5h:// URL."
         )
@@ -218,11 +229,18 @@ def validate_test_url(url) -> str:
     if not isinstance(url, str):
         raise ValueError("Test URL must be a string.")
     cleaned = url.strip()
-    if any(ch in cleaned for ch in ("\r", "\n", "\t", " ")):
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned):
         raise ValueError("Test URL cannot contain whitespace or control characters.")
-    parsed = urlparse(cleaned)
-    if (parsed.scheme or "").lower() not in {"http", "https"} or not parsed.hostname:
+    try:
+        parsed = urlparse(cleaned)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Test URL must be a valid http:// or https:// URL.") from exc
+    if (parsed.scheme or "").lower() not in {"http", "https"} or not hostname:
         raise ValueError("Test URL must be a valid http:// or https:// URL.")
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("Test URL port must be between 1 and 65535.")
     return cleaned
 
 
@@ -333,7 +351,10 @@ def merge_no_proxy(*values: str) -> str:
 def _is_socks_url(url: str) -> bool:
     if not url:
         return False
-    return (urlparse(url).scheme or "").lower() in SOCKS_SCHEMES
+    try:
+        return (urlparse(url).scheme or "").lower() in SOCKS_SCHEMES
+    except ValueError:
+        return False
 
 
 def detect_env_proxy(environ=None) -> dict:
@@ -487,8 +508,11 @@ def apply_cli_proxy_env(
 
 
 def should_bypass_proxy(target_url: str, no_proxy: str) -> bool:
-    parsed = urlparse(target_url or "")
-    host = (parsed.hostname or "").strip().lower()
+    try:
+        parsed = urlparse(target_url or "")
+        host = (parsed.hostname or "").strip().lower()
+    except ValueError:
+        return True
     if not host:
         return True
     if host in {"127.0.0.1", "localhost", "::1"}:

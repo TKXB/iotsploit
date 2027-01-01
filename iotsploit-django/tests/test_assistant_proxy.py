@@ -893,3 +893,57 @@ def test_ambiguous_proxy_urls_rejected_and_redacted_across_rest_discovery_and_co
     assert encoded_data["https_proxy"] == "socks5h://alice:****@proxy.local:7890"
     assert encoded_data["effective_endpoint"] == "socks5h://proxy.local:7890"
     assert "dummy" not in encoded_resp.content.decode()
+
+
+def test_urlparse_nfkc_and_bracket_errors_never_leak_credentials_on_put_and_post(db):
+    rf = RequestFactory()
+    nfkc_proxy = "socks5h://alice:dummy@proxy.local\uff1a7890"
+    invalid_ipv6_proxy = "http://alice:dummy@[::1:7890"
+    nfkc_test_url = "https://alice:dummy@api.example.com\uff1a443"
+
+    for bad_proxy in (nfkc_proxy, invalid_ipv6_proxy):
+        put_resp = assistant_proxy_config(
+            rf.put(
+                "/api/assistant-proxy/",
+                data=json.dumps({"enabled": True, "http_proxy": bad_proxy}),
+                content_type="application/json",
+            )
+        )
+        assert put_resp.status_code == 400
+        put_body = put_resp.content.decode()
+        assert json.loads(put_body)["success"] is False
+        assert "alice" not in put_body
+        assert "dummy" not in put_body
+        assert "NFKC" not in put_body
+
+        post_resp = assistant_proxy_test(
+            rf.post(
+                "/api/assistant-proxy/test/",
+                data=json.dumps({"http_proxy": bad_proxy}),
+                content_type="application/json",
+            )
+        )
+        assert post_resp.status_code == 400
+        post_body = post_resp.content.decode()
+        assert json.loads(post_body)["success"] is False
+        assert "alice" not in post_body
+        assert "dummy" not in post_body
+        assert "NFKC" not in post_body
+
+        assert mask_proxy_url(bad_proxy) == UNPARSEABLE_PROXY_PLACEHOLDER
+        assert proxy_policy.proxy_endpoint_label(bad_proxy) == UNPARSEABLE_PROXY_PLACEHOLDER
+
+    # validate_test_url() also never leaks credentials from stdlib urlparse NFKC ValueError.
+    test_url_resp = assistant_proxy_test(
+        rf.post(
+            "/api/assistant-proxy/test/",
+            data=json.dumps({"http_proxy": "http://127.0.0.1:7891", "test_url": nfkc_test_url}),
+            content_type="application/json",
+        )
+    )
+    assert test_url_resp.status_code == 400
+    test_url_body = test_url_resp.content.decode()
+    assert json.loads(test_url_body)["success"] is False
+    assert "alice" not in test_url_body
+    assert "dummy" not in test_url_body
+    assert "NFKC" not in test_url_body
