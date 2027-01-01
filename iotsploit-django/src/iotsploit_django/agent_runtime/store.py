@@ -1,14 +1,20 @@
 """Database access runs off the ASGI event loop."""
 
 from channels.db import database_sync_to_async
-from django.db import OperationalError, transaction
+from django.db import OperationalError, ProgrammingError, transaction
 from django.db.models import F
 from django.utils import timezone
 import time
 import uuid
 
-from iotsploit_django.adapters.django.assistant import AssistantEvent, AssistantSession, MCPServer
+from iotsploit_django.adapters.django.assistant import (
+    AssistantEvent,
+    AssistantProxyConfig,
+    AssistantSession,
+    MCPServer,
+)
 from iotsploit_django.agent_runtime.mcp_policy import resolve_servers, serialize_server_snapshot
+from iotsploit_django.agent_runtime.proxy_policy import ProxySettings
 from iotsploit_django.models.AIModel_Model import AIModelConfig
 
 
@@ -105,6 +111,14 @@ def configs():
 @database_sync_to_async
 def enabled_mcp_servers():
     return resolve_servers(list(MCPServer.objects.filter(enabled=True).order_by("name")))
+
+
+@database_sync_to_async
+def proxy_settings() -> ProxySettings:
+    try:
+        return AssistantProxyConfig.load().to_proxy_settings()
+    except (OperationalError, ProgrammingError):
+        return ProxySettings()
 
 
 @database_sync_to_async
