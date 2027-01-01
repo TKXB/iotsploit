@@ -18,13 +18,15 @@ if not apps.ready:
     django.setup()
 
 from iotsploit_django.adapters.django.assistant import AssistantProxyConfig
-from iotsploit_django.agent_runtime import agents, providers, proxy_policy, runtime as runtime_module, store
-from iotsploit_django.agent_runtime.errors import BACKEND_UNREACHABLE, PROVIDER_AUTH_ERROR, AssistantError
+from iotsploit_django.agent_runtime import agents, mcp_policy, providers, proxy_policy, runtime as runtime_module, store
+from iotsploit_django.agent_runtime.errors import AGENT_PROTOCOL_ERROR, BACKEND_UNREACHABLE, PROVIDER_AUTH_ERROR, AssistantError
 from iotsploit_django.agent_runtime.proxy_policy import (
     DEFAULT_NO_PROXY,
     KEEP_PROXY_SENTINEL,
+    UNPARSEABLE_PROXY_PLACEHOLDER,
     ProxySettings,
     build_provider_httpx_client,
+    has_masked_credentials,
     mask_proxy_url,
     proxy_discovery_summary,
     sanitize_proxy_error_text,
@@ -71,10 +73,20 @@ def test_mask_and_sanitize_hide_credentials():
     assert mask_proxy_url("http://127.0.0.1:7891") == "http://127.0.0.1:7891"
     assert mask_proxy_url("http://alice:supersecret@127.0.0.1:7891") == "http://alice:****@127.0.0.1:7891"
     assert mask_proxy_url("socks5h://tokenonly@127.0.0.1:1080") == "socks5h://****@127.0.0.1:1080"
+    # Scheme-less or unparseable values must never echo credentials.
+    assert mask_proxy_url("user:dummy@host:80") == UNPARSEABLE_PROXY_PLACEHOLDER
+    assert "dummy" not in mask_proxy_url("user:dummy@host:80")
     assert (
         sanitize_proxy_error_text("connect failed via socks5h://alice:secret@127.0.0.1:1080")
         == "connect failed via socks5h://****@127.0.0.1:1080"
     )
+    # Uppercase schemes and scheme-less user:pass@host are also redacted.
+    upper = sanitize_proxy_error_text("proxy failed via SOCKS5H://alice:TOPSECRET@127.0.0.1:1080 and bob:pwd@host:80")
+    assert "TOPSECRET" not in upper
+    assert "pwd" not in upper
+    assert "SOCKS5H://****@127.0.0.1:1080" in upper
+    assert has_masked_credentials("http://alice:****@127.0.0.1:7892") is True
+    assert has_masked_credentials("http://127.0.0.1:7892") is False
 
 
 def test_proxy_config_model_encrypts_credentials(db):
@@ -512,3 +524,197 @@ def test_discovery_includes_proxy_summary(db, monkeypatch):
     assert discovery["proxy"]["source"] == "ui"
     assert discovery["proxy"]["endpoint"] == "127.0.0.1:7891"
     assert proxy_discovery_summary(loaded_settings)["endpoint"] == "127.0.0.1:7891"
+
+
+def test_ambient_all_proxy_without_no_proxy_keeps_ollama_and_mcp_direct(monkeypatch):
+    monkeypatch.setenv("ALL_PROXY", "socks5h://127.0.0.1:7890")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.delenv("HTTP_PROXY", raising=False)
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    monkeypatch.delenv("http_proxy", raising=False)
+    monkeypatch.delenv("https_proxy", raising=False)
+    monkeypatch.delenv("IOTSPLOIT_ASSISTANT_HTTP_PROXY", raising=False)
+    monkeypatch.delenv("IOTSPLOIT_ASSISTANT_HTTPS_PROXY", raising=False)
+    monkeypatch.delenv("IOTSPLOIT_ASSISTANT_ALL_PROXY", raising=False)
+
+    async def _check():
+        # Loopback Ollama API provider must force direct transport (trust_env=False).
+        ollama_client = build_provider_httpx_client("http://127.0.0.1:11434/v1", ProxySettings(enabled=False))
+        assert isinstance(ollama_client, httpx.AsyncClient)
+        assert ollama_client._trust_env is False
+        assert "SOCKS" not in type(ollama_client._transport).__name__
+        await ollama_client.aclose()
+
+        # Direct MCP httpx factory must ignore ambient ALL_PROXY for both HTTP and SSE transports.
+        mcp_client = providers._direct_mcp_httpx_client_factory()
+        assert mcp_client._trust_env is False
+        assert "SOCKS" not in type(mcp_client._transport).__name__
+        await mcp_client.aclose()
+
+        captured = []
+
+        class _DummyCM:
+            def __init__(self, label, kwargs):
+                captured.append((label, kwargs))
+
+            async def __aenter__(self):
+                return ("r", "w", None) if captured[-1][0] == "http" else ("r", "w")
+
+            async def __aexit__(self, *args):
+                return None
+
+        monkeypatch.setattr(providers, "streamablehttp_client", lambda url, **kw: _DummyCM("http", kw))
+        monkeypatch.setattr(providers, "sse_client", lambda url, **kw: _DummyCM("sse", kw))
+
+        async with providers._open_mcp_transport("http://127.0.0.1:9900/mcp", transport="http"):
+            pass
+        async with providers._open_mcp_transport("http://127.0.0.1:9900/sse", transport="sse"):
+            pass
+
+        assert len(captured) == 2
+        for _, kw in captured:
+            assert kw["httpx_client_factory"] is providers._direct_mcp_httpx_client_factory
+
+    asyncio.run(_check())
+
+
+def test_per_installation_key_and_legacy_fallback_and_unreadable_credentials(db, tmp_path, monkeypatch):
+    monkeypatch.setenv("IOTSPLOIT_ASSISTANT_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7891")
+    monkeypatch.setenv("ALL_PROXY", "socks5h://127.0.0.1:7890")
+
+    # 1. Per-installation key is created under state dir with 0600 permissions.
+    row = AssistantProxyConfig.load()
+    row.enabled = True
+    row.set_http_proxy("http://alice:secret@127.0.0.1:7891")
+    row.save()
+    key_file = tmp_path / ".proxy_secret.key"
+    assert key_file.is_file()
+    assert (key_file.stat().st_mode & 0o777) == 0o600
+    assert AssistantProxyConfig.load().get_http_proxy() == "http://alice:secret@127.0.0.1:7891"
+
+    # 2. Backward-compatible fallback: ciphertext encrypted with legacy SECRET_KEY still decrypts.
+    import base64
+
+    legacy_token = mcp_policy._fernet().encrypt(b"socks5h://legacy:pw@127.0.0.1:7890")
+    row.http_proxy_encrypted = base64.urlsafe_b64encode(legacy_token).decode("ascii")
+    row.save()
+    assert AssistantProxyConfig.load().get_http_proxy() == "socks5h://legacy:pw@127.0.0.1:7890"
+
+    # 3. Corrupted ciphertext surfaces an explicit error for checked engines and preserves
+    #    exclusion policy for unchecked Qoder China (never silently falls back to ambient proxy).
+    row.http_proxy_encrypted = "not-valid-fernet-ciphertext"
+    row.targets = {"codex": True, "claude": True, "opencode": True, "qoderclicn": False, "api_providers": True}
+    row.save()
+    broken = AssistantProxyConfig.load().to_proxy_settings()
+    assert broken.decryption_error
+
+    qoder_auth = tmp_path / ".qoder-cn" / ".auth"
+    qoder_auth.mkdir(parents=True)
+    (qoder_auth / "user").write_text("signed-in")
+    _, qoder_env = agents.prepare("qoderclicn", tmp_path / "qoder-corrupt", None, proxy=broken)
+    for key in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        assert key not in qoder_env
+
+    with pytest.raises(AssistantError) as codex_exc:
+        agents.prepare("codex", tmp_path / "codex-corrupt", None, proxy=broken)
+    assert codex_exc.value.code == AGENT_PROTOCOL_ERROR
+    assert "decrypted" in codex_exc.value.message.lower()
+
+    with pytest.raises(AssistantError) as api_exc:
+        build_provider_httpx_client("https://api.openai.com/v1", broken)
+    assert api_exc.value.code == AGENT_PROTOCOL_ERROR
+    assert "decrypted" in api_exc.value.message.lower()
+
+    # Discovery reports UI error rather than silently claiming ambient env.
+    summary = proxy_discovery_summary(broken)
+    assert summary["source"] == "ui"
+    assert summary["error"]
+
+
+def test_rest_rejects_edited_masked_url_and_redacts_unparseable_env_preview(db, monkeypatch):
+    rf = RequestFactory()
+    monkeypatch.setenv("HTTP_PROXY", "user:dummy@host:80")
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    monkeypatch.delenv("ALL_PROXY", raising=False)
+    monkeypatch.delenv("IOTSPLOIT_ASSISTANT_HTTP_PROXY", raising=False)
+
+    get_resp = assistant_proxy_config(rf.get("/api/assistant-proxy/"))
+    assert get_resp.status_code == 200
+    assert "dummy" not in get_resp.content.decode()
+    assert json.loads(get_resp.content)["data"]["env_detected"]["http_proxy"] == UNPARSEABLE_PROXY_PLACEHOLDER
+
+    # Save credentialed proxy, then try changing only the port while leaving '****'.
+    save_resp = assistant_proxy_config(
+        rf.put(
+            "/api/assistant-proxy/",
+            data=json.dumps({"enabled": True, "http_proxy": "http://alice:realpass@127.0.0.1:7891"}),
+            content_type="application/json",
+        )
+    )
+    assert save_resp.status_code == 200
+
+    edited_masked_put = assistant_proxy_config(
+        rf.put(
+            "/api/assistant-proxy/",
+            data=json.dumps({"enabled": True, "http_proxy": "http://alice:****@127.0.0.1:7892"}),
+            content_type="application/json",
+        )
+    )
+    assert edited_masked_put.status_code == 400
+    assert "masked credentials" in json.loads(edited_masked_put.content)["error"].lower()
+    # Original secret remains intact.
+    assert AssistantProxyConfig.load().get_http_proxy() == "http://alice:realpass@127.0.0.1:7891"
+
+    edited_masked_test = assistant_proxy_test(
+        rf.post(
+            "/api/assistant-proxy/test/",
+            data=json.dumps({"http_proxy": "http://alice:****@127.0.0.1:7892"}),
+            content_type="application/json",
+        )
+    )
+    assert edited_masked_test.status_code == 400
+    assert "masked credentials" in json.loads(edited_masked_test.content)["error"].lower()
+
+
+def test_codex_workspace_routing_discovery_failed_classifies_as_backend_unreachable(tmp_path, monkeypatch):
+    monkeypatch.setenv("IOTSPLOIT_ASSISTANT_STATE_DIR", str(tmp_path))
+    lines = [
+        json.dumps({"id": 1, "result": {}}).encode() + b"\n",
+        json.dumps({"id": 2, "result": {"thread": {"id": "th-1"}}}).encode() + b"\n",
+        json.dumps({"id": 3, "result": {"turn": {"id": "tu-1"}}}).encode() + b"\n",
+        json.dumps(
+            {
+                "method": "turn/completed",
+                "params": {
+                    "turn": {
+                        "id": "tu-1",
+                        "status": "failed",
+                        "error": {"message": "workspace routing discovery failed"},
+                    }
+                },
+            }
+        ).encode()
+        + b"\n",
+    ]
+
+    async def _run():
+        reader = asyncio.StreamReader()
+        for line in lines:
+            reader.feed_data(line)
+        reader.feed_eof()
+        process = SimpleNamespace(stdin=SimpleNamespace(write=lambda _: None, drain=AsyncMock()), stdout=reader)
+        session = SimpleNamespace(id="sess-3", native_session_id="")
+
+        async def emit(kind, payload):
+            pass
+
+        await agents.codex_turn(process, session, "ping", emit)
+
+    with pytest.raises(AssistantError) as exc_info:
+        asyncio.run(_run())
+
+    assert exc_info.value.code == BACKEND_UNREACHABLE
+    assert "AI Assistant Settings -> Proxy" in exc_info.value.message

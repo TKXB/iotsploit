@@ -12,6 +12,7 @@ from iotsploit_django.agent_runtime.mcp_policy import (
 )
 from iotsploit_django.agent_runtime.proxy_policy import (
     DEFAULT_NO_PROXY,
+    ProxyDecryptionError,
     ProxySettings,
     decrypt_proxy_url,
     encrypt_proxy_url,
@@ -56,12 +57,25 @@ class AssistantProxyConfig(models.Model):
         return decrypt_proxy_url(self.https_proxy_encrypted)
 
     def to_proxy_settings(self) -> ProxySettings:
+        http_proxy = ""
+        https_proxy = ""
+        errors = []
+        try:
+            http_proxy = self.get_http_proxy()
+        except ProxyDecryptionError as exc:
+            errors.append(str(exc))
+        try:
+            https_proxy = self.get_https_proxy()
+        except ProxyDecryptionError as exc:
+            if str(exc) not in errors:
+                errors.append(str(exc))
         return ProxySettings(
             enabled=bool(self.enabled),
-            http_proxy=self.get_http_proxy(),
-            https_proxy=self.get_https_proxy(),
+            http_proxy=http_proxy,
+            https_proxy=https_proxy,
             no_proxy=self.no_proxy if self.no_proxy is not None else DEFAULT_NO_PROXY,
             targets=validate_targets(self.targets if self.targets else None),
+            decryption_error="; ".join(errors),
         )
 
 

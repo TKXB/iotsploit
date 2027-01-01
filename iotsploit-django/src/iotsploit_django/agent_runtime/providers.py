@@ -6,6 +6,7 @@ import json
 import logging
 import time
 
+import httpx
 from mcp import ClientSession
 from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamablehttp_client
@@ -78,10 +79,30 @@ def _unwrap_exception_message(exc):
     return str(exc).strip() or type(exc).__name__
 
 
+def _direct_mcp_httpx_client_factory(
+    headers=None,
+    timeout=None,
+    auth=None,
+) -> httpx.AsyncClient:
+    """Create an MCP httpx client that never inherits ambient HTTP/SOCKS proxies."""
+    kwargs = {
+        "follow_redirects": True,
+        "trust_env": False,
+        "timeout": httpx.Timeout(30.0) if timeout is None else timeout,
+    }
+    if headers is not None:
+        kwargs["headers"] = headers
+    if auth is not None:
+        kwargs["auth"] = auth
+    return httpx.AsyncClient(**kwargs)
+
+
 @asynccontextmanager
 async def _open_mcp_transport(url, headers=None, *, transport=MCP_TRANSPORT_HTTP):
     resolved_transport = validate_server_transport(transport)
-    kwargs = {"headers": headers} if headers else {}
+    kwargs = {"httpx_client_factory": _direct_mcp_httpx_client_factory}
+    if headers:
+        kwargs["headers"] = headers
     if resolved_transport == MCP_TRANSPORT_SSE:
         async with sse_client(url, **kwargs) as (read, write):
             yield read, write

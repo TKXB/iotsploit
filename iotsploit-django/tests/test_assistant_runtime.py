@@ -2048,7 +2048,16 @@ def test_mcp_sse_transport_client_routing(monkeypatch):
     assert res["success"] is True
     assert res["tool_count"] == 1
     assert res["tools"][0]["name"] == "frida_ls_devices"
-    assert calls == [("sse", "http://192.168.1.12:8765/sse", {"headers": {"Authorization": "Bearer tok"}})]
+    assert calls == [
+        (
+            "sse",
+            "http://192.168.1.12:8765/sse",
+            {
+                "headers": {"Authorization": "Bearer tok"},
+                "httpx_client_factory": providers._direct_mcp_httpx_client_factory,
+            },
+        )
+    ]
 
 
 def test_mcp_server_crud_persists_sse_transport(db, monkeypatch):

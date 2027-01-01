@@ -6,19 +6,25 @@ import base64
 from dataclasses import dataclass, field
 import ipaddress
 import os
+from pathlib import Path
 import re
 import time
 from urllib.parse import urlparse, urlunparse
 
+from cryptography.fernet import Fernet, InvalidToken
+from django.conf import settings
 import httpx
 
-from .mcp_policy import _fernet, ensure_loopback_no_proxy
+from .errors import AGENT_PROTOCOL_ERROR, AssistantError
+from .mcp_policy import _fernet as _legacy_fernet, ensure_loopback_no_proxy
 
 PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
 SOCKS_SCHEMES = frozenset({"socks5", "socks5h"})
 DEFAULT_NO_PROXY = "127.0.0.1,localhost,::1"
 DEFAULT_TEST_URL = "https://api.openai.com"
 KEEP_PROXY_SENTINEL = "__KEEP__"
+MASK_TOKEN = "****"
+UNPARSEABLE_PROXY_PLACEHOLDER = "<unparseable-proxy>"
 
 PROXY_TARGET_KEYS = ("codex", "claude", "opencode", "qoderclicn", "api_providers")
 DEFAULT_PROXY_TARGETS = {
@@ -36,7 +42,12 @@ ASSISTANT_HTTPS_PROXY_ENV = "IOTSPLOIT_ASSISTANT_HTTPS_PROXY"
 ASSISTANT_ALL_PROXY_ENV = "IOTSPLOIT_ASSISTANT_ALL_PROXY"
 ASSISTANT_NO_PROXY_ENV = "IOTSPLOIT_ASSISTANT_NO_PROXY"
 
-_CREDENTIAL_URL_RE = re.compile(r"((?:https?|socks5h?)://)([^/@\s]+)@")
+_GENERIC_CREDENTIAL_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s]+)@")
+_BARE_CREDENTIAL_RE = re.compile(r"(?<!\S)([^\s/@:]+:[^\s/@]+)@")
+
+
+class ProxyDecryptionError(ValueError):
+    """Raised when a persisted proxy credential cannot be decrypted."""
 
 
 @dataclass(frozen=True)
@@ -46,6 +57,7 @@ class ProxySettings:
     https_proxy: str = ""
     no_proxy: str = DEFAULT_NO_PROXY
     targets: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_PROXY_TARGETS))
+    decryption_error: str = ""
 
     @property
     def effective_http_proxy(self) -> str:
@@ -58,6 +70,49 @@ class ProxySettings:
     @property
     def has_proxy(self) -> bool:
         return bool(self.http_proxy or self.https_proxy)
+
+
+def _installation_key_path() -> Path:
+    root = Path(
+        os.getenv(
+            "IOTSPLOIT_ASSISTANT_STATE_DIR",
+            str(Path.home() / ".local" / "state" / "iotsploit" / "assistant"),
+        )
+    )
+    return root / ".proxy_secret.key"
+
+
+def _primary_fernet(*, create: bool = True) -> Fernet | None:
+    configured = getattr(settings, "AI_MODEL_ENCRYPTION_KEY", None)
+    if configured:
+        key = configured.encode() if isinstance(configured, str) else configured
+        return Fernet(key)
+
+    key_path = _installation_key_path()
+    if key_path.is_file():
+        raw = key_path.read_bytes().strip()
+        if raw:
+            return Fernet(raw)
+    if not create:
+        return None
+
+    key_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    generated = Fernet.generate_key()
+    try:
+        fd = os.open(str(key_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        raw = key_path.read_bytes().strip()
+        return Fernet(raw)
+    else:
+        try:
+            os.write(fd, generated)
+        finally:
+            os.close(fd)
+        try:
+            key_path.chmod(0o600)
+        except OSError:
+            pass
+        return Fernet(generated)
 
 
 def validate_proxy_url(url, *, field_name: str = "Proxy URL") -> str:
@@ -83,6 +138,23 @@ def validate_proxy_url(url, *, field_name: str = "Proxy URL") -> str:
     if port is not None and not (1 <= port <= 65535):
         raise ValueError(f"{field_name} port must be between 1 and 65535.")
     return cleaned
+
+
+def has_masked_credentials(url: str) -> bool:
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return False
+    try:
+        parsed = urlparse(cleaned)
+    except ValueError:
+        return f"{MASK_TOKEN}@" in cleaned
+    if parsed.password == MASK_TOKEN or parsed.username == MASK_TOKEN:
+        return True
+    if "@" in (parsed.netloc or ""):
+        userinfo = parsed.netloc.rsplit("@", 1)[0]
+        if userinfo == MASK_TOKEN or userinfo.endswith(f":{MASK_TOKEN}") or userinfo.startswith(f"{MASK_TOKEN}:"):
+            return True
+    return False
 
 
 def validate_no_proxy(value) -> str:
@@ -136,7 +208,8 @@ def encrypt_proxy_url(url: str) -> str:
     cleaned = validate_proxy_url(url)
     if not cleaned:
         return ""
-    token = _fernet().encrypt(cleaned.encode("utf-8"))
+    fernet = _primary_fernet(create=True)
+    token = fernet.encrypt(cleaned.encode("utf-8"))
     return base64.urlsafe_b64encode(token).decode("ascii")
 
 
@@ -145,9 +218,35 @@ def decrypt_proxy_url(encrypted: str) -> str:
         return ""
     try:
         token = base64.urlsafe_b64decode(encrypted.encode("ascii"))
-        return _fernet().decrypt(token).decode("utf-8")
+    except Exception as exc:
+        raise ProxyDecryptionError(
+            "Stored proxy credentials could not be decrypted. "
+            "Re-enter and save the proxy URL in AI Assistant Settings -> Proxy."
+        ) from exc
+
+    candidates = []
+    try:
+        primary = _primary_fernet(create=False)
+        if primary is not None:
+            candidates.append(primary)
     except Exception:
-        return ""
+        pass
+    try:
+        # Backward-compatible fallback for rows encrypted before per-installation keys.
+        candidates.append(_legacy_fernet())
+    except Exception:
+        pass
+
+    for fernet in candidates:
+        try:
+            return fernet.decrypt(token).decode("utf-8")
+        except (InvalidToken, UnicodeDecodeError, ValueError):
+            continue
+
+    raise ProxyDecryptionError(
+        "Stored proxy credentials could not be decrypted. "
+        "Re-enter and save the proxy URL in AI Assistant Settings -> Proxy."
+    )
 
 
 def _format_host_port(hostname: str, port: int | None) -> str:
@@ -159,20 +258,24 @@ def mask_proxy_url(url: str) -> str:
     cleaned = (url or "").strip()
     if not cleaned:
         return ""
+    if any(ch in cleaned for ch in ("\r", "\n", "\t", " ")):
+        return UNPARSEABLE_PROXY_PLACEHOLDER
     try:
         parsed = urlparse(cleaned)
-        if not parsed.hostname:
-            return _CREDENTIAL_URL_RE.sub(r"\1****@", cleaned)
-        if parsed.username is None and parsed.password is None:
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in PROXY_SCHEMES or not parsed.hostname:
+            return UNPARSEABLE_PROXY_PLACEHOLDER
+        port = parsed.port
+        if parsed.username is None and parsed.password is None and "@" not in (parsed.netloc or ""):
             return cleaned
-        hostport = _format_host_port(parsed.hostname, parsed.port)
+        hostport = _format_host_port(parsed.hostname, port)
         if parsed.username is not None and parsed.password is not None:
-            netloc = f"{parsed.username}:****@{hostport}"
+            netloc = f"{parsed.username}:{MASK_TOKEN}@{hostport}"
         else:
-            netloc = f"****@{hostport}"
+            netloc = f"{MASK_TOKEN}@{hostport}"
         return urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment))
     except ValueError:
-        return _CREDENTIAL_URL_RE.sub(r"\1****@", cleaned)
+        return UNPARSEABLE_PROXY_PLACEHOLDER
 
 
 def proxy_endpoint_label(url: str) -> str:
@@ -181,19 +284,20 @@ def proxy_endpoint_label(url: str) -> str:
         return ""
     try:
         parsed = urlparse(cleaned)
-        if not parsed.hostname:
-            return ""
-        hostport = _format_host_port(parsed.hostname, parsed.port)
         scheme = (parsed.scheme or "").lower()
+        if scheme not in PROXY_SCHEMES or not parsed.hostname:
+            return UNPARSEABLE_PROXY_PLACEHOLDER
+        hostport = _format_host_port(parsed.hostname, parsed.port)
         if scheme in SOCKS_SCHEMES:
             return f"{scheme}://{hostport}"
         return hostport
     except ValueError:
-        return ""
+        return UNPARSEABLE_PROXY_PLACEHOLDER
 
 
 def sanitize_proxy_error_text(text: str) -> str:
-    return _CREDENTIAL_URL_RE.sub(r"\1****@", str(text or ""))
+    redacted = _GENERIC_CREDENTIAL_URL_RE.sub(rf"\1{MASK_TOKEN}@", str(text or ""))
+    return _BARE_CREDENTIAL_RE.sub(f"{MASK_TOKEN}@", redacted)
 
 
 def merge_no_proxy(*values: str) -> str:
@@ -256,14 +360,23 @@ def detect_env_proxy(environ=None) -> dict:
 
 
 def proxy_discovery_summary(db_settings: ProxySettings | None, environ=None) -> dict:
-    if db_settings and db_settings.enabled and db_settings.has_proxy:
-        primary = db_settings.effective_https_proxy or db_settings.effective_http_proxy
-        return {
-            "enabled": True,
-            "source": "ui",
-            "endpoint": proxy_endpoint_label(primary),
-            "targets": dict(db_settings.targets),
-        }
+    if db_settings and db_settings.enabled:
+        if db_settings.decryption_error:
+            return {
+                "enabled": True,
+                "source": "ui",
+                "endpoint": "",
+                "error": db_settings.decryption_error,
+                "targets": dict(db_settings.targets),
+            }
+        if db_settings.has_proxy:
+            primary = db_settings.effective_https_proxy or db_settings.effective_http_proxy
+            return {
+                "enabled": True,
+                "source": "ui",
+                "endpoint": proxy_endpoint_label(primary),
+                "targets": dict(db_settings.targets),
+            }
     detected = detect_env_proxy(environ)
     if detected["source"] != "none":
         primary = detected["https_proxy"] or detected["http_proxy"] or detected["all_proxy"]
@@ -316,11 +429,19 @@ def apply_cli_proxy_env(
     environ=None,
 ) -> dict:
     """Apply resolved proxy settings onto a CLI subprocess env without mutating os.environ."""
-    if db_settings is not None and db_settings.enabled and db_settings.has_proxy:
+    if db_settings is not None and db_settings.enabled:
         if not db_settings.targets.get(engine, False):
-            # Explicitly strip inherited host proxy vars so an unchecked engine is guaranteed direct.
+            # Explicitly strip inherited host proxy vars so an unchecked engine is guaranteed direct,
+            # even if persisted credentials for other engines cannot be decrypted.
             _strip_proxy_env(env)
             return env
+        if db_settings.decryption_error:
+            raise AssistantError(AGENT_PROTOCOL_ERROR, db_settings.decryption_error)
+        if not db_settings.has_proxy:
+            raise AssistantError(
+                AGENT_PROTOCOL_ERROR,
+                "Assistant proxy is enabled but no proxy URL is configured. Update AI Assistant Settings -> Proxy.",
+            )
         _inject_proxy_env(
             env,
             http_proxy=db_settings.effective_http_proxy,
@@ -382,7 +503,6 @@ def should_bypass_proxy(target_url: str, no_proxy: str) -> bool:
             except ValueError:
                 pass
             continue
-        # Strip optional :port (handling IPv6 brackets [::1]:8080)
         rule_host = entry
         if rule_host.startswith("["):
             end = rule_host.find("]")
@@ -422,9 +542,16 @@ def build_provider_httpx_client(
     environ=None,
 ) -> httpx.AsyncClient | None:
     """Build an explicit httpx.AsyncClient for API-mode LLM calls, or None to use SDK defaults."""
-    if db_settings is not None and db_settings.enabled and db_settings.has_proxy:
+    if db_settings is not None and db_settings.enabled:
         if not db_settings.targets.get("api_providers", True):
             return httpx.AsyncClient(trust_env=False)
+        if db_settings.decryption_error:
+            raise AssistantError(AGENT_PROTOCOL_ERROR, db_settings.decryption_error)
+        if not db_settings.has_proxy:
+            raise AssistantError(
+                AGENT_PROTOCOL_ERROR,
+                "Assistant proxy is enabled but no proxy URL is configured. Update AI Assistant Settings -> Proxy.",
+            )
         if should_bypass_proxy(target_url, db_settings.no_proxy):
             return httpx.AsyncClient(trust_env=False)
         return _build_httpx_for_proxies(
@@ -433,9 +560,12 @@ def build_provider_httpx_client(
         )
 
     detected = detect_env_proxy(environ)
+    if detected["source"] != "none" and should_bypass_proxy(target_url, detected["no_proxy"]):
+        # Always force direct transport for loopback/NO_PROXY targets (e.g. Ollama on 127.0.0.1)
+        # even when ambient ALL_PROXY/HTTP_PROXY is set without NO_PROXY.
+        return httpx.AsyncClient(trust_env=False)
+
     if detected["source"] == "assistant_env":
-        if should_bypass_proxy(target_url, detected["no_proxy"]):
-            return httpx.AsyncClient(trust_env=False)
         return _build_httpx_for_proxies(
             http_proxy=detected["http_proxy"],
             https_proxy=detected["https_proxy"],

@@ -369,7 +369,7 @@ class AssistantRuntime:
                 config = await store.config(session.config_id)
                 session.config_id = config.id
                 proxy = await store.proxy_settings()
-                if proxy.enabled and proxy.has_proxy:
+                if proxy.enabled:
                     await api_turn(session, config, emit, proxy=proxy)
                 else:
                     await api_turn(session, config, emit)
@@ -378,7 +378,7 @@ class AssistantRuntime:
                 context = "\n".join(m["content"] for m in session.history[-4:])
                 proxy = await store.proxy_settings()
                 prompt_text = f"{context}\n\n{prompt}" if context else prompt
-                if proxy.enabled and proxy.has_proxy:
+                if proxy.enabled:
                     await agents.cli_turn(session, prompt_text, emit, proxy=proxy)
                 else:
                     await agents.cli_turn(session, prompt_text, emit)

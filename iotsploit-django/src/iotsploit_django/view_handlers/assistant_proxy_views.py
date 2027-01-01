@@ -11,7 +11,9 @@ from iotsploit_django.adapters.django.assistant import AssistantProxyConfig
 from iotsploit_django.agent_runtime.proxy_policy import (
     DEFAULT_TEST_URL,
     KEEP_PROXY_SENTINEL,
+    ProxyDecryptionError,
     detect_env_proxy,
+    has_masked_credentials,
     mask_proxy_url,
     proxy_discovery_summary,
     test_proxy_connection,
@@ -39,12 +41,13 @@ def _serialize_config(row: AssistantProxyConfig) -> dict:
         "enabled": settings.enabled,
         "http_proxy": mask_proxy_url(settings.http_proxy),
         "https_proxy": mask_proxy_url(settings.https_proxy),
-        "has_http_proxy": bool(settings.http_proxy),
-        "has_https_proxy": bool(settings.https_proxy),
+        "has_http_proxy": bool(settings.http_proxy) or bool(row.http_proxy_encrypted),
+        "has_https_proxy": bool(settings.https_proxy) or bool(row.https_proxy_encrypted),
         "no_proxy": settings.no_proxy,
         "targets": dict(settings.targets),
         "effective_source": summary["source"],
         "effective_endpoint": summary["endpoint"],
+        "decryption_error": settings.decryption_error,
         "env_detected": {
             "source": detected["source"],
             "http_proxy": mask_proxy_url(detected["http_proxy"]),
@@ -56,16 +59,38 @@ def _serialize_config(row: AssistantProxyConfig) -> dict:
     }
 
 
-def _resolve_submitted_proxy(raw_value, existing_plain: str, *, field_name: str) -> str:
+def _read_existing_proxy(getter) -> tuple[str, str]:
+    try:
+        return getter(), ""
+    except ProxyDecryptionError as exc:
+        return "", str(exc)
+
+
+def _resolve_submitted_proxy(
+    raw_value,
+    existing_plain: str,
+    existing_error: str,
+    *,
+    field_name: str,
+) -> str:
     if raw_value is None:
+        if existing_error:
+            raise ValueError(existing_error)
         return existing_plain
     if not isinstance(raw_value, str):
         raise ValueError(f"{field_name} must be a string.")
     cleaned = raw_value.strip()
     if cleaned == KEEP_PROXY_SENTINEL:
+        if existing_error:
+            raise ValueError(existing_error)
         return existing_plain
     if existing_plain and cleaned == mask_proxy_url(existing_plain):
         return existing_plain
+    if has_masked_credentials(cleaned):
+        raise ValueError(
+            f"{field_name} contains masked credentials ('****'). "
+            "Re-enter the full username and password when changing the proxy URL."
+        )
     return validate_proxy_url(cleaned, field_name=field_name)
 
 
@@ -78,20 +103,28 @@ def assistant_proxy_config(request):
 
     try:
         data = _parse_json_body(request)
-        existing_http = row.get_http_proxy()
-        existing_https = row.get_https_proxy()
+        existing_http, existing_http_err = _read_existing_proxy(row.get_http_proxy)
+        existing_https, existing_https_err = _read_existing_proxy(row.get_https_proxy)
 
         enabled = bool(data["enabled"]) if "enabled" in data else bool(row.enabled)
-        http_proxy = (
-            _resolve_submitted_proxy(data["http_proxy"], existing_http, field_name="HTTP Proxy URL")
-            if "http_proxy" in data
-            else existing_http
-        )
-        https_proxy = (
-            _resolve_submitted_proxy(data["https_proxy"], existing_https, field_name="HTTPS Proxy URL")
-            if "https_proxy" in data
-            else existing_https
-        )
+        if "http_proxy" in data:
+            http_proxy = _resolve_submitted_proxy(
+                data["http_proxy"], existing_http, existing_http_err, field_name="HTTP Proxy URL"
+            )
+        else:
+            if enabled and existing_http_err:
+                raise ValueError(existing_http_err)
+            http_proxy = existing_http
+
+        if "https_proxy" in data:
+            https_proxy = _resolve_submitted_proxy(
+                data["https_proxy"], existing_https, existing_https_err, field_name="HTTPS Proxy URL"
+            )
+        else:
+            if enabled and existing_https_err:
+                raise ValueError(existing_https_err)
+            https_proxy = existing_https
+
         no_proxy = validate_no_proxy(data["no_proxy"]) if "no_proxy" in data else row.no_proxy
         targets = validate_targets(data["targets"]) if "targets" in data else validate_targets(row.targets)
 
@@ -115,19 +148,27 @@ def assistant_proxy_test(request):
     try:
         data = _parse_json_body(request)
         row = AssistantProxyConfig.load()
-        existing_http = row.get_http_proxy()
-        existing_https = row.get_https_proxy()
+        existing_http, existing_http_err = _read_existing_proxy(row.get_http_proxy)
+        existing_https, existing_https_err = _read_existing_proxy(row.get_https_proxy)
 
-        http_proxy = (
-            _resolve_submitted_proxy(data["http_proxy"], existing_http, field_name="HTTP Proxy URL")
-            if "http_proxy" in data
-            else existing_http
-        )
-        https_proxy = (
-            _resolve_submitted_proxy(data["https_proxy"], existing_https, field_name="HTTPS Proxy URL")
-            if "https_proxy" in data
-            else existing_https
-        )
+        if "http_proxy" in data:
+            http_proxy = _resolve_submitted_proxy(
+                data["http_proxy"], existing_http, existing_http_err, field_name="HTTP Proxy URL"
+            )
+        else:
+            if existing_http_err:
+                raise ValueError(existing_http_err)
+            http_proxy = existing_http
+
+        if "https_proxy" in data:
+            https_proxy = _resolve_submitted_proxy(
+                data["https_proxy"], existing_https, existing_https_err, field_name="HTTPS Proxy URL"
+            )
+        else:
+            if existing_https_err and not http_proxy:
+                raise ValueError(existing_https_err)
+            https_proxy = existing_https
+
         test_url = data.get("test_url") or DEFAULT_TEST_URL
 
         result = async_to_sync(test_proxy_connection)(http_proxy, https_proxy, test_url=test_url)
