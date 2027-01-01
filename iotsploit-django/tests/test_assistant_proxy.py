@@ -947,3 +947,213 @@ def test_urlparse_nfkc_and_bracket_errors_never_leak_credentials_on_put_and_post
     assert "alice" not in test_url_body
     assert "dummy" not in test_url_body
     assert "NFKC" not in test_url_body
+
+
+def test_prepare_agy_isolates_home_mcp_sandbox_and_proxy(tmp_path, monkeypatch):
+    real_home = tmp_path / "real_home"
+    (real_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (real_home / ".gemini" / "config").mkdir(parents=True)
+    (real_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text("oauth-secret")
+    (real_home / ".gemini" / "config" / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"personal-blender": {"command": "blender-mcp"}}})
+    )
+    monkeypatch.setattr(Path, "home", lambda: real_home)
+    monkeypatch.setenv("ANTIGRAVITY_SOURCE_METADATA", "leaked")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9999")
+
+    servers = [
+        mcp_policy.MCPServerSpec(name="iotsploit", url="http://127.0.0.1:9900/mcp", required=True, transport="http"),
+        mcp_policy.MCPServerSpec(
+            name="lab-http",
+            url="https://mcp.lab.local/mcp",
+            headers={"Authorization": "Bearer lab-tok"},
+            transport="http",
+        ),
+        mcp_policy.MCPServerSpec(name="legacy-sse", url="http://127.0.0.1:9901/sse", transport="sse"),
+    ]
+    proxy = ProxySettings(enabled=True, http_proxy="socks5h://127.0.0.1:7891", no_proxy="10.0.0.0/8")
+
+    folder = tmp_path / "sess-agy"
+    args, env = agents.prepare("agy", folder, "conv-123", servers=servers, proxy=proxy)
+
+    assert "--no-server" in args
+    assert "--disable-slash-commands" in args
+    assert "--sandbox" in args
+    assert "--output-format" in args and "stream-json" in args
+    assert "--conversation" in args and "conv-123" in args
+
+    settings_idx = args.index("--settings") + 1
+    settings_obj = json.loads(args[settings_idx])
+    assert settings_obj["permissions"]["allow"] == ["mcp(iotsploit/*)", "mcp(lab-http/*)"]
+    assert "Bash(*)" in settings_obj["permissions"]["deny"]
+
+    private_home = Path(env["HOME"])
+    assert private_home == folder / "agy"
+    assert (private_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").read_text() == "oauth-secret"
+    mcp_cfg = json.loads((private_home / ".gemini" / "config" / "mcp_config.json").read_text())
+    assert set(mcp_cfg["mcpServers"]) == {"iotsploit", "lab-http"}
+    assert "personal-blender" not in mcp_cfg["mcpServers"]
+    assert "legacy-sse" not in mcp_cfg["mcpServers"]
+    assert mcp_cfg["mcpServers"]["lab-http"]["headers"] == {"Authorization": "Bearer lab-tok"}
+    assert "ANTIGRAVITY_SOURCE_METADATA" not in env
+
+    assert env["HTTP_PROXY"] == "socks5h://127.0.0.1:7891"
+    assert env["HTTPS_PROXY"] == "socks5h://127.0.0.1:7891"
+    assert env["ALL_PROXY"] == "socks5h://127.0.0.1:7891"
+    for item in ("10.0.0.0/8", "127.0.0.1", "localhost", "::1"):
+        assert item in env["NO_PROXY"]
+
+    # Unchecking agy explicitly strips ambient proxy env vars.
+    proxy_off = ProxySettings(
+        enabled=True,
+        http_proxy="http://127.0.0.1:7891",
+        targets={**proxy_policy.DEFAULT_PROXY_TARGETS, "agy": False},
+    )
+    _, env_direct = agents.prepare("agy", tmp_path / "sess-agy-direct", None, servers=servers, proxy=proxy_off)
+    for key in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        assert key not in env_direct
+
+
+def test_agy_turn_streams_text_mcp_tools_resume_and_error_classification():
+    lines = [
+        json.dumps({"event": "init", "conversation_id": "conv-abc", "init": {"tools": ["call_mcp_tool"]}}).encode()
+        + b"\n",
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv-abc",
+                    "step_index": 2,
+                    "state": "ACTIVE",
+                    "step_type": "tool",
+                    "tool_name": "read_file",
+                    "tool_info": {"name": "read_file", "parameters": {"Path": "/tmp/schema.json"}},
+                },
+            }
+        ).encode()
+        + b"\n",
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv-abc",
+                    "step_index": 4,
+                    "state": "ACTIVE",
+                    "step_type": "tool",
+                    "tool_name": "call_mcp_tool",
+                    "tool_info": {
+                        "name": "call_mcp_tool",
+                        "parameters": {"ServerName": "iotsploit", "ToolName": "system_status", "Arguments": {}},
+                    },
+                },
+            }
+        ).encode()
+        + b"\n",
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv-abc",
+                    "step_index": 4,
+                    "state": "DONE",
+                    "step_type": "tool",
+                    "tool_name": "call_mcp_tool",
+                    "tool_info": {
+                        "name": "call_mcp_tool",
+                        "parameters": {"ServerName": "iotsploit", "ToolName": "system_status", "Arguments": {}},
+                        "output": '{"status":"success","healthy":true}',
+                    },
+                },
+            }
+        ).encode()
+        + b"\n",
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv-abc",
+                    "step_index": 5,
+                    "state": "ACTIVE",
+                    "step_type": "agent_response",
+                    "text_delta": "Backend healthy.",
+                },
+            }
+        ).encode()
+        + b"\n",
+        json.dumps(
+            {
+                "event": "result",
+                "result": {"conversation_id": "conv-abc", "status": "SUCCESS", "response": "Backend healthy."},
+            }
+        ).encode()
+        + b"\n",
+    ]
+
+    emitted = []
+
+    async def _run_ok():
+        reader = asyncio.StreamReader()
+        for line in lines:
+            reader.feed_data(line)
+        reader.feed_eof()
+        process = SimpleNamespace(stdout=reader, returncode=0, wait=AsyncMock(return_value=0))
+        session = SimpleNamespace(id="sess-agy-1", native_session_id="")
+
+        async def emit(kind, payload):
+            emitted.append((kind, payload))
+
+        await agents.agy_turn(process, session, emit, server_names=("iotsploit",))
+        return session.native_session_id
+
+    conv_id = asyncio.run(_run_ok())
+    assert conv_id == "conv-abc"
+    assert emitted == [
+        ("tool.start", {"name": "system_status", "arguments": {}, "call_id": "agy-step-4"}),
+        (
+            "tool.result",
+            {"name": "system_status", "output": '{"status":"success","healthy":true}', "call_id": "agy-step-4"},
+        ),
+        ("text.delta", {"text": "Backend healthy."}),
+    ]
+
+    # Network/EOF error through proxy classifies as BackendUnreachable and redacts proxy credentials.
+    async def _run_net_fail():
+        reader = asyncio.StreamReader()
+        reader.feed_eof()
+        stderr_task = asyncio.create_task(
+            asyncio.sleep(
+                0,
+                result='Eligibility check failed via socks5h://alice:topsecret@proxy.local:7891: EOF',
+            )
+        )
+        process = SimpleNamespace(stdout=reader, returncode=1, wait=AsyncMock(return_value=1))
+        session = SimpleNamespace(id="sess-agy-2", native_session_id="")
+
+        async def emit(kind, payload):
+            pass
+
+        await agents.agy_turn(process, session, emit, stderr_task=stderr_task)
+
+    with pytest.raises(AssistantError) as net_exc:
+        asyncio.run(_run_net_fail())
+    assert net_exc.value.code == BACKEND_UNREACHABLE
+    assert "AI Assistant Settings -> Proxy" in net_exc.value.message
+    assert "topsecret" not in net_exc.value.message
+
+    # Auth failure classifies as ProviderAuthError with agy login hint.
+    async def _run_auth_fail():
+        reader = asyncio.StreamReader()
+        reader.feed_eof()
+        stderr_task = asyncio.create_task(asyncio.sleep(0, result="401 Unauthorized: please sign in"))
+        process = SimpleNamespace(stdout=reader, returncode=1, wait=AsyncMock(return_value=1))
+        session = SimpleNamespace(id="sess-agy-3", native_session_id="")
+
+        async def emit(kind, payload):
+            pass
+
+        await agents.agy_turn(process, session, emit, stderr_task=stderr_task)
+
+    with pytest.raises(AssistantError) as auth_exc:
+        asyncio.run(_run_auth_fail())
+    assert auth_exc.value.code == PROVIDER_AUTH_ERROR
+    assert "agy login" in auth_exc.value.message

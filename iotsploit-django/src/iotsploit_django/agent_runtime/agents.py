@@ -19,6 +19,7 @@ from .errors import (
 from .mcp_policy import (
     MCP_OFFLINE_ERROR,
     MCP_SERVER_NAME,
+    MCP_TRANSPORT_HTTP,
     QODER_MCP_BRIDGE_TOOLS,
     builtin_mcp_server,
     deserialize_server_snapshot,
@@ -26,11 +27,18 @@ from .mcp_policy import (
     is_tool_error,
     mcp_http_config,
     parse_mcp_tool,
+    validate_server_transport,
 )
 from .proxy_policy import apply_cli_proxy_env, sanitize_proxy_error_text
 
 
-MINIMUM = {"claude": (2, 1, 248), "codex": (0, 160, 0), "opencode": (1, 17, 18), "qoderclicn": (1, 1, 106)}
+MINIMUM = {
+    "agy": (1, 6, 0),
+    "claude": (2, 1, 248),
+    "codex": (0, 160, 0),
+    "opencode": (1, 17, 18),
+    "qoderclicn": (1, 1, 106),
+}
 QODER_CALL_MARKER = "<｜DSML｜ calls>"
 
 
@@ -174,9 +182,11 @@ def prepare(engine, folder, native_id, servers=None, proxy=None):
     resolved = list(servers) if servers else [builtin_mcp_server()]
     if engine == "qoderclicn":
         return prepare_qoder(folder, native_id, servers=resolved, proxy=proxy)
+    if engine == "agy":
+        return prepare_agy(folder, native_id, servers=resolved, proxy=proxy)
     env = os.environ.copy()
     for key in list(env):
-        if key.startswith(("CODEX_", "CLAUDE_", "OPENCODE_")):
+        if key.startswith(("CODEX_", "CLAUDE_", "OPENCODE_", "ANTIGRAVITY_", "AGY_")):
             env.pop(key)
     apply_cli_proxy_env(env, engine, proxy, servers=resolved)
     if engine == "claude":
@@ -329,6 +339,85 @@ def prepare_qoder(folder, native_id, servers=None, proxy=None):
     return args, env
 
 
+_AGY_AUTH_REL_PATHS = (
+    (".gemini", "antigravity-cli", "antigravity-oauth-token"),
+    (".gemini", "antigravity-cli", "installation_id"),
+    (".gemini", "oauth_creds.json"),
+    (".gemini", "google_accounts.json"),
+    (".gemini", "user_id"),
+)
+
+
+def prepare_agy(folder, native_id, servers=None, proxy=None):
+    """Prepare an isolated Antigravity CLI (agy) HOME with auth-only reuse and sandboxed MCP access."""
+    home = folder / "agy"
+    cli_dir = home / ".gemini" / "antigravity-cli"
+    config_dir = home / ".gemini" / "config"
+    cli_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    config_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    real_home = Path.home()
+    for parts in _AGY_AUTH_REL_PATHS:
+        source = real_home.joinpath(*parts)
+        destination = home.joinpath(*parts)
+        if source.is_file() and not destination.exists():
+            destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            shutil.copyfile(source, destination)
+            destination.chmod(0o600)
+
+    resolved = list(servers) if servers else [builtin_mcp_server()]
+    mcp_servers = {}
+    for server in resolved:
+        transport = validate_server_transport(getattr(server, "transport", MCP_TRANSPORT_HTTP))
+        if transport != MCP_TRANSPORT_HTTP:
+            logging.getLogger(__name__).warning(
+                "Skipping MCP server '%s' for agy: transport '%s' is not supported by agy (requires Streamable HTTP)",
+                server.name,
+                transport,
+            )
+            continue
+        entry = {"url": server.url}
+        if server.headers:
+            entry["headers"] = dict(server.headers)
+        mcp_servers[server.name] = entry
+
+    _write_private(config_dir / "mcp_config.json", json.dumps({"mcpServers": mcp_servers}))
+    _write_private(
+        folder / "GEMINI.md",
+        f"Use the {MCP_SERVER_NAME} MCP server tools when answering IoTSploit questions or operating IoTSploit "
+        "devices and plugins. Do not run local shell commands or modify local files; local shell and file edits "
+        "are disabled in this chat.\n",
+    )
+
+    env = os.environ.copy()
+    for key in list(env):
+        if key.startswith(("CODEX_", "CLAUDE_", "OPENCODE_", "ANTIGRAVITY_", "AGY_")):
+            env.pop(key)
+    env.update(HOME=str(home), USERPROFILE=str(home))
+    for kind in ("CONFIG", "DATA", "STATE", "CACHE"):
+        env[f"XDG_{kind}_HOME"] = str(home / ".xdg" / kind.lower())
+    apply_cli_proxy_env(env, "agy", proxy, servers=resolved)
+
+    settings_payload = {
+        "permissions": {
+            "allow": [f"mcp({name}/*)" for name in mcp_servers],
+            "deny": ["Bash(*)", "Edit(*)", "Write(*)"],
+        }
+    }
+    args = [
+        "--no-server",
+        "--disable-slash-commands",
+        "--sandbox",
+        "--settings",
+        json.dumps(settings_payload, separators=(",", ":")),
+        "--output-format",
+        "stream-json",
+    ]
+    if native_id:
+        args += ["--conversation", native_id]
+    return args, env
+
+
 def _validate_init_event(engine, event, allowed_servers=None):
     plugins = event.get("plugins") or []
     mcp_servers = event.get("mcp_servers") or []
@@ -408,9 +497,10 @@ async def cli_turn(session, prompt, emit, *, on_activity=None, proxy=None):
     servers = deserialize_server_snapshot(getattr(session, "mcp_servers", None))
     server_names = tuple(server.name for server in servers)
     args, env = prepare(session.engine, folder, session.native_session_id, servers=servers, proxy=proxy)
+    exec_args = [*args, f"--print={prompt}"] if session.engine == "agy" else list(args)
     process = await asyncio.create_subprocess_exec(
         session.binary_path,
-        *args,
+        *exec_args,
         cwd=folder,
         env=env,
         stdin=asyncio.subprocess.PIPE,
@@ -436,6 +526,17 @@ async def cli_turn(session, prompt, emit, *, on_activity=None, proxy=None):
                 process,
                 session,
                 prompt,
+                emit,
+                on_activity=touch,
+                server_names=server_names,
+                stderr_task=stderr,
+            )
+        elif session.engine == "agy":
+            if process.stdin is not None:
+                process.stdin.close()
+            await agy_turn(
+                process,
+                session,
                 emit,
                 on_activity=touch,
                 server_names=server_names,
@@ -821,4 +922,137 @@ async def codex_turn(process, session, prompt, emit, *, on_activity=None, server
     raise _classify_codex_failure(
         detail,
         fallback_message="Codex exited without completing the turn.",
+    )
+
+
+def _classify_agy_failure(detail: str, *, fallback_message: str) -> AssistantError:
+    cleaned = _short_codex_detail(detail)
+    if not cleaned:
+        return AssistantError(AGENT_PROTOCOL_ERROR, fallback_message)
+    lower = cleaned.lower()
+    if any(word in lower for word in ("login", "log in", "sign in", "unauthorized", "authentication", "oauth", "not logged in")):
+        return AssistantError(
+            PROVIDER_AUTH_ERROR,
+            "needs_login: Run agy login on the runtime host, then start a new chat.",
+        )
+    if any(word in lower for word in _CODEX_NETWORK_KEYWORDS):
+        return AssistantError(
+            BACKEND_UNREACHABLE,
+            f"Antigravity could not reach the model endpoint ({cleaned}). "
+            "Check HTTP/SOCKS5 proxy settings in AI Assistant Settings -> Proxy.",
+        )
+    return AssistantError(
+        AGENT_PROTOCOL_ERROR,
+        f"Antigravity turn failed ({cleaned}). Check sign-in, model access, and proxy settings.",
+    )
+
+
+async def agy_turn(process, session, emit, *, on_activity=None, server_names=None, stderr_task=None):
+    touch = _activity_hook(emit, on_activity)
+    allowed_names = set(server_names) if server_names else {MCP_SERVER_NAME}
+    completed = False
+    emitted_text = False
+    result_error = ""
+    pending_tools = {}
+
+    async for raw_line in process.stdout:
+        if touch:
+            touch()
+        if not raw_line.strip():
+            continue
+        event = _decode_cli_event("agy", raw_line)
+        conv_id = event.get("conversation_id")
+        if not conv_id and isinstance(event.get("step_update"), dict):
+            conv_id = event["step_update"].get("conversation_id")
+        if not conv_id and isinstance(event.get("result"), dict):
+            conv_id = event["result"].get("conversation_id")
+        if conv_id:
+            session.native_session_id = str(conv_id)
+
+        kind = event.get("event")
+        if kind == "step_update":
+            step = event.get("step_update") if isinstance(event.get("step_update"), dict) else {}
+            step_type = step.get("step_type")
+            if step_type == "agent_response":
+                delta = step.get("text_delta")
+                if isinstance(delta, str) and delta:
+                    emitted_text = True
+                    await emit("text.delta", {"text": delta})
+            elif step_type == "tool" and step.get("tool_name") == "call_mcp_tool":
+                tool_info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
+                params = tool_info.get("parameters") if isinstance(tool_info.get("parameters"), dict) else {}
+                server_name = str(params.get("ServerName") or MCP_SERVER_NAME).strip()
+                target = str(params.get("ToolName") or "").strip()
+                arguments = params.get("Arguments") if isinstance(params.get("Arguments"), dict) else {}
+                step_index = step.get("step_index")
+                call_id = f"agy-step-{step_index}" if step_index is not None else f"agy-{server_name}-{target}"
+                state = str(step.get("state") or "").upper()
+                if server_name in allowed_names and target:
+                    if state == "ACTIVE" and call_id not in pending_tools:
+                        pending_tools[call_id] = (server_name, target)
+                        await emit(
+                            "tool.start",
+                            _tool_event_payload(
+                                {"name": target, "arguments": arguments, "call_id": call_id},
+                                server_name,
+                            ),
+                        )
+                    elif state in {"DONE", "ERROR"}:
+                        if call_id not in pending_tools:
+                            await emit(
+                                "tool.start",
+                                _tool_event_payload(
+                                    {"name": target, "arguments": arguments, "call_id": call_id},
+                                    server_name,
+                                ),
+                            )
+                        else:
+                            pending_tools.pop(call_id, None)
+                        err_obj = tool_info.get("error")
+                        raw_output = (
+                            err_obj.get("message")
+                            if isinstance(err_obj, dict) and "message" in err_obj
+                            else (err_obj if err_obj is not None else tool_info.get("output"))
+                        )
+                        output = format_tool_output(raw_output)
+                        error = is_tool_error(output, state == "ERROR" or bool(err_obj))
+                        await emit(
+                            "tool.error" if error else "tool.result",
+                            _tool_event_payload(
+                                {"name": target, "output": output, "call_id": call_id},
+                                server_name,
+                            ),
+                        )
+        elif kind == "result":
+            res = event.get("result") if isinstance(event.get("result"), dict) else {}
+            status = str(res.get("status") or "").upper()
+            if status == "SUCCESS":
+                fallback_text = res.get("response")
+                if not emitted_text and isinstance(fallback_text, str) and fallback_text:
+                    emitted_text = True
+                    await emit("text.delta", {"text": fallback_text})
+                if not emitted_text and res.get("denied_actions"):
+                    result_error = "Action denied in headless sandbox mode."
+                else:
+                    completed = True
+            else:
+                err_val = res.get("error")
+                if isinstance(err_val, dict):
+                    result_error = str(err_val.get("message") or err_val)
+                else:
+                    result_error = str(err_val or res.get("message") or status).strip()
+
+    await process.wait()
+    if completed and process.returncode == 0:
+        return
+    stderr_text = ""
+    if stderr_task is not None:
+        try:
+            stderr_text = str(await stderr_task or "").strip()
+        except Exception:
+            stderr_text = ""
+    detail = result_error or stderr_text
+    raise _classify_agy_failure(
+        detail,
+        fallback_message="Antigravity exited without completing the turn. Check sign-in and proxy settings.",
     )

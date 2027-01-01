@@ -26,11 +26,12 @@ KEEP_PROXY_SENTINEL = "__KEEP__"
 MASK_TOKEN = "****"
 UNPARSEABLE_PROXY_PLACEHOLDER = "<unparseable-proxy>"
 
-PROXY_TARGET_KEYS = ("codex", "claude", "opencode", "qoderclicn", "api_providers")
+PROXY_TARGET_KEYS = ("codex", "claude", "opencode", "agy", "qoderclicn", "api_providers")
 DEFAULT_PROXY_TARGETS = {
     "codex": True,
     "claude": True,
     "opencode": True,
+    "agy": True,
     "qoderclicn": False,
     "api_providers": True,
 }
