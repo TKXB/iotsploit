@@ -269,7 +269,7 @@ def ensure_loopback_no_proxy(env, url=None):
         return env
     existing = env.get("NO_PROXY") or env.get("no_proxy") or ""
     items = [item.strip() for item in existing.split(",") if item.strip()]
-    for loopback in ("127.0.0.1", "localhost"):
+    for loopback in ("127.0.0.1", "localhost", "::1"):
         if loopback not in items:
             items.append(loopback)
     value = ",".join(items)

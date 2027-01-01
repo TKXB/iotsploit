@@ -22,12 +22,12 @@ from .mcp_policy import (
     QODER_MCP_BRIDGE_TOOLS,
     builtin_mcp_server,
     deserialize_server_snapshot,
-    ensure_loopback_no_proxy,
     format_tool_output,
     is_tool_error,
     mcp_http_config,
     parse_mcp_tool,
 )
+from .proxy_policy import apply_cli_proxy_env, sanitize_proxy_error_text
 
 
 MINIMUM = {"claude": (2, 1, 248), "codex": (0, 160, 0), "opencode": (1, 17, 18), "qoderclicn": (1, 1, 106)}
@@ -168,17 +168,17 @@ def _tool_event_payload(base, server_name):
     return base
 
 
-def prepare(engine, folder, native_id, servers=None):
+def prepare(engine, folder, native_id, servers=None, proxy=None):
     """Only credentials are reused. User/project hooks and external MCP configs are not."""
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     resolved = list(servers) if servers else [builtin_mcp_server()]
     if engine == "qoderclicn":
-        return prepare_qoder(folder, native_id, servers=resolved)
+        return prepare_qoder(folder, native_id, servers=resolved, proxy=proxy)
     env = os.environ.copy()
     for key in list(env):
         if key.startswith(("CODEX_", "CLAUDE_", "OPENCODE_")):
             env.pop(key)
-    ensure_loopback_no_proxy(env, resolved)
+    apply_cli_proxy_env(env, engine, proxy, servers=resolved)
     if engine == "claude":
         config = folder / "mcp.json"
         _write_private(config, json.dumps(mcp_http_config(resolved)))
@@ -271,7 +271,7 @@ def prepare(engine, folder, native_id, servers=None):
     return ["app-server", "--strict-config"], env
 
 
-def prepare_qoder(folder, native_id, servers=None):
+def prepare_qoder(folder, native_id, servers=None, proxy=None):
     home = folder / "qoder"
     profile = home / ".qoder-cn"
     auth = profile / ".auth"
@@ -296,7 +296,7 @@ def prepare_qoder(folder, native_id, servers=None):
     env.update(HOME=str(home), USERPROFILE=str(home))
     for kind in ("CONFIG", "DATA", "STATE", "CACHE"):
         env[f"XDG_{kind}_HOME"] = str(home / kind.lower())
-    ensure_loopback_no_proxy(env, resolved)
+    apply_cli_proxy_env(env, "qoderclicn", proxy, servers=resolved)
 
     config = folder / "mcp.json"
     _write_private(config, json.dumps(mcp_http_config(resolved)))
@@ -399,7 +399,7 @@ def _activity_hook(emit, on_activity=None):
         return None
 
 
-async def cli_turn(session, prompt, emit, *, on_activity=None):
+async def cli_turn(session, prompt, emit, *, on_activity=None, proxy=None):
     touch = _activity_hook(emit, on_activity)
     root = Path(
         os.getenv("IOTSPLOIT_ASSISTANT_STATE_DIR", str(Path.home() / ".local" / "state" / "iotsploit" / "assistant"))
@@ -407,7 +407,7 @@ async def cli_turn(session, prompt, emit, *, on_activity=None):
     folder = root / str(session.id)
     servers = deserialize_server_snapshot(getattr(session, "mcp_servers", None))
     server_names = tuple(server.name for server in servers)
-    args, env = prepare(session.engine, folder, session.native_session_id, servers=servers)
+    args, env = prepare(session.engine, folder, session.native_session_id, servers=servers, proxy=proxy)
     process = await asyncio.create_subprocess_exec(
         session.binary_path,
         *args,
@@ -432,7 +432,15 @@ async def cli_turn(session, prompt, emit, *, on_activity=None):
     stderr = asyncio.create_task(drain())
     try:
         if session.engine == "codex":
-            await codex_turn(process, session, prompt, emit, on_activity=touch, server_names=server_names)
+            await codex_turn(
+                process,
+                session,
+                prompt,
+                emit,
+                on_activity=touch,
+                server_names=server_names,
+                stderr_task=stderr,
+            )
         else:
             qoder = session.engine == "qoderclicn"
             classify_error = classify_qoder_error if qoder else classify_agent_error
@@ -603,11 +611,61 @@ async def cli_turn(session, prompt, emit, *, on_activity=None):
         await stderr
 
 
-async def codex_turn(process, session, prompt, emit, *, on_activity=None, server_names=None):
+_CODEX_NETWORK_KEYWORDS = (
+    "connection",
+    "proxy",
+    "socks",
+    "timed out",
+    "timeout",
+    "dns",
+    "tls",
+    "ssl",
+    "network",
+    "eof",
+    "refused",
+    "unreachable",
+    "reset by peer",
+    "error sending request",
+    "failed to connect",
+    "407",
+    "502",
+    "503",
+)
+
+
+def _short_codex_detail(text: str, limit: int = 200) -> str:
+    cleaned = " ".join(sanitize_proxy_error_text(text).split())
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: limit - 1] + "…"
+
+
+def _classify_codex_failure(detail: str, *, fallback_message: str) -> AssistantError:
+    cleaned = _short_codex_detail(detail)
+    if not cleaned:
+        return AssistantError(AGENT_PROTOCOL_ERROR, fallback_message)
+    lower = cleaned.lower()
+    if agent_error(lower).startswith("needs_login:"):
+        return AssistantError(PROVIDER_AUTH_ERROR, agent_error(lower))
+    if any(word in lower for word in _CODEX_NETWORK_KEYWORDS):
+        return AssistantError(
+            BACKEND_UNREACHABLE,
+            f"Codex could not reach the model endpoint ({cleaned}). "
+            "Check HTTP/SOCKS5 proxy settings in AI Assistant Settings -> Proxy.",
+        )
+    return AssistantError(
+        AGENT_PROTOCOL_ERROR,
+        f"Codex turn failed ({cleaned}). Check sign-in, model access, and proxy settings.",
+    )
+
+
+async def codex_turn(process, session, prompt, emit, *, on_activity=None, server_names=None, stderr_task=None):
     touch = _activity_hook(emit, on_activity)
     allowed_names = tuple(server_names) if server_names else (MCP_SERVER_NAME,)
     sequence = 0
     completed_status = None
+    completed_error = ""
+    last_error_detail = ""
     pending_tools = {}
 
     def _resolve_codex_tool(item):
@@ -624,7 +682,7 @@ async def codex_turn(process, session, prompt, emit, *, on_activity=None, server
         await process.stdin.drain()
 
     async def notification(event):
-        nonlocal completed_status
+        nonlocal completed_status, completed_error, last_error_detail
         method, params = event.get("method"), event.get("params", {})
         if "id" in event and "method" in event:
             # Never approve a shell, file, or MCP elicitation request.
@@ -673,8 +731,22 @@ async def codex_turn(process, session, prompt, emit, *, on_activity=None, server
                             server_name,
                         ),
                     )
+        elif method == "error":
+            err_obj = params.get("error") if isinstance(params, dict) else None
+            if isinstance(err_obj, dict):
+                detail = str(err_obj.get("message") or err_obj.get("additionalDetails") or "").strip()
+            else:
+                detail = str((params.get("message") if isinstance(params, dict) else "") or err_obj or "").strip()
+            if detail:
+                last_error_detail = detail
         elif method == "turn/completed":
-            completed_status = params["turn"]["status"]
+            turn = params.get("turn") if isinstance(params, dict) and isinstance(params.get("turn"), dict) else {}
+            completed_status = turn.get("status")
+            err_obj = turn.get("error")
+            if isinstance(err_obj, dict):
+                completed_error = str(err_obj.get("message") or err_obj.get("additionalDetails") or "").strip()
+            elif err_obj:
+                completed_error = str(err_obj).strip()
 
     async def rpc(method, params):
         nonlocal sequence
@@ -732,9 +804,18 @@ async def codex_turn(process, session, prompt, emit, *, on_activity=None, server
         raise
     if completed_status == "completed":
         return
+    detail = completed_error or last_error_detail
+    if not detail and stderr_task is not None and stderr_task.done() and not stderr_task.cancelled():
+        try:
+            detail = str(stderr_task.result() or "").strip()
+        except Exception:
+            detail = ""
     if completed_status:
-        raise AssistantError(
-            AGENT_PROTOCOL_ERROR,
-            "Codex turn failed or was interrupted. Check sign-in and model access.",
+        raise _classify_codex_failure(
+            detail,
+            fallback_message="Codex turn failed or was interrupted. Check sign-in and model access.",
         )
-    raise AssistantError(AGENT_PROTOCOL_ERROR, "Codex exited without completing the turn.")
+    raise _classify_codex_failure(
+        detail,
+        fallback_message="Codex exited without completing the turn.",
+    )

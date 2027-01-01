@@ -10,6 +10,59 @@ from iotsploit_django.agent_runtime.mcp_policy import (
     encrypt_headers,
     mask_headers,
 )
+from iotsploit_django.agent_runtime.proxy_policy import (
+    DEFAULT_NO_PROXY,
+    ProxySettings,
+    decrypt_proxy_url,
+    encrypt_proxy_url,
+    validate_targets,
+)
+
+
+class AssistantProxyConfig(models.Model):
+    """Singleton HTTP/HTTPS/SOCKS5 proxy configuration scoped to AI Assistant."""
+
+    SINGLETON_PK = 1
+
+    enabled = models.BooleanField(default=False)
+    http_proxy_encrypted = models.TextField(blank=True, default="")
+    https_proxy_encrypted = models.TextField(blank=True, default="")
+    no_proxy = models.TextField(blank=True, default=DEFAULT_NO_PROXY)
+    targets = models.JSONField(blank=True, default=dict)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def save(self, *args, **kwargs):
+        self.pk = self.SINGLETON_PK
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def load(cls) -> "AssistantProxyConfig":
+        return cls.objects.filter(pk=cls.SINGLETON_PK).first() or cls(
+            pk=cls.SINGLETON_PK,
+            no_proxy=DEFAULT_NO_PROXY,
+            targets=validate_targets(None),
+        )
+
+    def set_http_proxy(self, url: str) -> None:
+        self.http_proxy_encrypted = encrypt_proxy_url(url)
+
+    def get_http_proxy(self) -> str:
+        return decrypt_proxy_url(self.http_proxy_encrypted)
+
+    def set_https_proxy(self, url: str) -> None:
+        self.https_proxy_encrypted = encrypt_proxy_url(url)
+
+    def get_https_proxy(self) -> str:
+        return decrypt_proxy_url(self.https_proxy_encrypted)
+
+    def to_proxy_settings(self) -> ProxySettings:
+        return ProxySettings(
+            enabled=bool(self.enabled),
+            http_proxy=self.get_http_proxy(),
+            https_proxy=self.get_https_proxy(),
+            no_proxy=self.no_proxy if self.no_proxy is not None else DEFAULT_NO_PROXY,
+            targets=validate_targets(self.targets if self.targets else None),
+        )
 
 
 class MCPServer(models.Model):

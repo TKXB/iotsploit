@@ -11,6 +11,10 @@ from iotsploit_django.view_handlers.ai_model_views import (
     ai_model_update,
     ai_provider_list,
 )
+from iotsploit_django.view_handlers.assistant_proxy_views import (
+    assistant_proxy_config,
+    assistant_proxy_test,
+)
 from iotsploit_django.view_handlers.mcp_server_views import (
     mcp_server_builtin_test,
     mcp_server_create,
@@ -37,4 +41,6 @@ urlpatterns = [
     path("mcp-servers/<int:pk>/update/", mcp_server_update, name="mcp_server_update"),
     path("mcp-servers/<int:pk>/delete/", mcp_server_delete, name="mcp_server_delete"),
     path("mcp-servers/<int:pk>/test/", mcp_server_test, name="mcp_server_test"),
+    path("assistant-proxy/", assistant_proxy_config, name="assistant_proxy_config"),
+    path("assistant-proxy/test/", assistant_proxy_test, name="assistant_proxy_test"),
 ]

@@ -18,6 +18,7 @@ from .errors import (
 )
 from .mcp_policy import mcp_url
 from .providers import api_turn, list_mcp_tool_names, run_quick_action
+from .proxy_policy import proxy_discovery_summary
 
 logger = logging.getLogger(__name__)
 
@@ -265,6 +266,7 @@ class AssistantRuntime:
             "agents": self.discovery,
             "configs": await store.configs(),
             "quick_actions": quick_actions,
+            "proxy": proxy_discovery_summary(await store.proxy_settings()),
         }
 
     async def create(self, client_key, data):
@@ -366,11 +368,20 @@ class AssistantRuntime:
                 session.history.append({"role": "user", "content": prompt})
                 config = await store.config(session.config_id)
                 session.config_id = config.id
-                await api_turn(session, config, emit)
+                proxy = await store.proxy_settings()
+                if proxy.enabled and proxy.has_proxy:
+                    await api_turn(session, config, emit, proxy=proxy)
+                else:
+                    await api_turn(session, config, emit)
                 await store.record_usage(config.id)
             else:
                 context = "\n".join(m["content"] for m in session.history[-4:])
-                await agents.cli_turn(session, f"{context}\n\n{prompt}" if context else prompt, emit)
+                proxy = await store.proxy_settings()
+                prompt_text = f"{context}\n\n{prompt}" if context else prompt
+                if proxy.enabled and proxy.has_proxy:
+                    await agents.cli_turn(session, prompt_text, emit, proxy=proxy)
+                else:
+                    await agents.cli_turn(session, prompt_text, emit)
                 session.history = []
 
         try:

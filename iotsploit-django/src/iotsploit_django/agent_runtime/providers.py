@@ -29,6 +29,7 @@ from .mcp_policy import (
     mcp_url,
     validate_server_transport,
 )
+from .proxy_policy import build_provider_httpx_client
 
 logger = logging.getLogger(__name__)
 
@@ -309,7 +310,7 @@ async def _open_session_mcp_tools(session):
         await asyncio.gather(*(task for _, _, task in holders), return_exceptions=True)
 
 
-async def api_turn(session, config, emit, *, on_activity=None):
+async def api_turn(session, config, emit, *, on_activity=None, proxy=None):
     """Persist dialogue after a successful turn, including text from older histories."""
     touch = _activity_hook(emit, on_activity)
     history = []
@@ -362,8 +363,13 @@ async def api_turn(session, config, emit, *, on_activity=None):
                 for exposed_name, tool in exposed_tools
             ]
             messages = list(history)
+            base_url = config.api_url.rstrip("/")
+            custom_http = build_provider_httpx_client(base_url, proxy)
+            client_kwargs = {"api_key": config.get_api_key(), "base_url": base_url}
+            if custom_http is not None:
+                client_kwargs["http_client"] = custom_http
             try:
-                async with AsyncAnthropic(api_key=config.get_api_key(), base_url=config.api_url.rstrip("/")) as client:
+                async with AsyncAnthropic(**client_kwargs) as client:
                     for _ in range(MAX_TOOL_ROUNDS):
                         kwargs = {
                             "model": config.model_name,
@@ -430,6 +436,9 @@ async def api_turn(session, config, emit, *, on_activity=None):
             except Exception as exc:
                 logger.exception("Anthropic provider call failed (model=%s)", config.model_name)
                 raise classify_provider_error(exc) from exc
+            finally:
+                if custom_http is not None:
+                    await custom_http.aclose()
         else:
             from openai import AsyncAzureOpenAI, AsyncOpenAI
 
@@ -447,14 +456,21 @@ async def api_turn(session, config, emit, *, on_activity=None):
             url = config.api_url.rstrip("/")
             if provider == "ollama" and url.endswith("/api"):
                 url = url[:-4] + "/v1"
+            custom_http = build_provider_httpx_client(url, proxy)
             if provider == "azure_openai":
-                client = AsyncAzureOpenAI(
-                    api_key=config.get_api_key(),
-                    azure_endpoint=url.split("/openai/")[0],
-                    api_version=options.get("api_version", "2024-10-21"),
-                )
+                client_kwargs = {
+                    "api_key": config.get_api_key(),
+                    "azure_endpoint": url.split("/openai/")[0],
+                    "api_version": options.get("api_version", "2024-10-21"),
+                }
+                if custom_http is not None:
+                    client_kwargs["http_client"] = custom_http
+                client = AsyncAzureOpenAI(**client_kwargs)
             else:
-                client = AsyncOpenAI(api_key=config.get_api_key() or "ollama", base_url=url)
+                client_kwargs = {"api_key": config.get_api_key() or "ollama", "base_url": url}
+                if custom_http is not None:
+                    client_kwargs["http_client"] = custom_http
+                client = AsyncOpenAI(**client_kwargs)
             messages = [{"role": "system", "content": _system_prompt()}, *history]
             try:
                 async with client:
@@ -523,6 +539,9 @@ async def api_turn(session, config, emit, *, on_activity=None):
             except Exception as exc:
                 logger.exception("OpenAI-compatible provider call failed (provider=%s model=%s)", provider, config.model_name)
                 raise classify_provider_error(exc) from exc
+            finally:
+                if custom_http is not None:
+                    await custom_http.aclose()
 
     if limit_reached:
         raise AssistantError(
