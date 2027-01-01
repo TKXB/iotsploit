@@ -46,6 +46,8 @@ pytestmark = pytest.mark.unit
         "https://proxy.example.com:8443",
         "socks5://127.0.0.1:7890",
         "socks5h://alice:s3cr3t@127.0.0.1:1080",
+        "http://alice:123%23dummy@proxy.local:7890",
+        "socks5h://alice:pa%40dummy@proxy.local:7890",
         "http://[::1]:7891",
     ],
 )
@@ -62,6 +64,15 @@ def test_validate_proxy_url_accepts_http_https_and_socks5(url):
         "http://127.0.0.1:99999",
         "http://127.0.0.1:7891\nX-Injected: 1",
         "socks4://127.0.0.1:1080",
+        "http://alice:123#dummy@proxy.local:7890",
+        "http://alice:123?dummy@proxy.local:7890",
+        "http://alice:123/dummy@proxy.local:7890",
+        "http://alice:123;dummy@proxy.local:7890",
+        "http://127.0.0.1:7891/path",
+        "http://127.0.0.1:7891?foo=bar",
+        "http://127.0.0.1:7891#frag",
+        "http://127.0.0.1:7891/",
+        "socks5h://alice:pa@dummy@proxy.local:7890",
     ],
 )
 def test_validate_proxy_url_rejects_invalid_values(bad_url):
@@ -718,3 +729,167 @@ def test_codex_workspace_routing_discovery_failed_classifies_as_backend_unreacha
 
     assert exc_info.value.code == BACKEND_UNREACHABLE
     assert "AI Assistant Settings -> Proxy" in exc_info.value.message
+
+
+def test_ambiguous_proxy_urls_rejected_and_redacted_across_rest_discovery_and_codex(db, tmp_path, monkeypatch):
+    rf = RequestFactory()
+    monkeypatch.setenv("IOTSPLOIT_ASSISTANT_STATE_DIR", str(tmp_path))
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    monkeypatch.delenv("https_proxy", raising=False)
+    monkeypatch.delenv("ALL_PROXY", raising=False)
+    monkeypatch.delenv("all_proxy", raising=False)
+    monkeypatch.delenv("IOTSPLOIT_ASSISTANT_HTTP_PROXY", raising=False)
+    monkeypatch.delenv("IOTSPLOIT_ASSISTANT_HTTPS_PROXY", raising=False)
+    monkeypatch.delenv("IOTSPLOIT_ASSISTANT_ALL_PROXY", raising=False)
+
+    ambiguous_fragment = "http://alice:123#dummy@proxy.local:7890"
+    ambiguous_multi_at = "socks5h://alice:pa@dummy@proxy.local:7890"
+    ambiguous_query = "http://alice:123?dummy@proxy.local:7890"
+    ambiguous_path = "http://alice:123/dummy@proxy.local:7890"
+
+    # 1. Save (PUT) and Test (POST) reject ambiguous URLs with HTTP 400 and percent-encoding guidance.
+    for bad_url in (ambiguous_fragment, ambiguous_multi_at, ambiguous_query, ambiguous_path):
+        put_resp = assistant_proxy_config(
+            rf.put(
+                "/api/assistant-proxy/",
+                data=json.dumps({"enabled": True, "http_proxy": bad_url}),
+                content_type="application/json",
+            )
+        )
+        assert put_resp.status_code == 400
+        assert "percent-encode" in json.loads(put_resp.content)["error"].lower()
+
+        post_resp = assistant_proxy_test(
+            rf.post(
+                "/api/assistant-proxy/test/",
+                data=json.dumps({"http_proxy": bad_url}),
+                content_type="application/json",
+            )
+        )
+        assert post_resp.status_code == 400
+        assert "percent-encode" in json.loads(post_resp.content)["error"].lower()
+
+    # 2. Malformed ambient env URLs use safe placeholder in GET preview and discovery (no credential/host leak).
+    for bad_env in (ambiguous_fragment, ambiguous_multi_at):
+        monkeypatch.setenv("HTTP_PROXY", bad_env)
+        get_resp = assistant_proxy_config(rf.get("/api/assistant-proxy/"))
+        assert get_resp.status_code == 200
+        body = get_resp.content.decode()
+        data = json.loads(body)["data"]
+        assert data["env_detected"]["http_proxy"] == UNPARSEABLE_PROXY_PLACEHOLDER
+        assert data["effective_endpoint"] == UNPARSEABLE_PROXY_PLACEHOLDER
+        for secret in ("alice", "123", "pa@", "dummy"):
+            assert secret not in body
+
+        summary = proxy_discovery_summary(ProxySettings(enabled=False))
+        assert summary["endpoint"] == UNPARSEABLE_PROXY_PLACEHOLDER
+
+    # 3. Even if mocked persistence holds a malformed URL, GET and runtime discovery redact it safely.
+    monkeypatch.delenv("HTTP_PROXY", raising=False)
+    monkeypatch.setattr(
+        AssistantProxyConfig,
+        "to_proxy_settings",
+        lambda self: ProxySettings(enabled=True, http_proxy=ambiguous_fragment),
+    )
+    get_mocked = assistant_proxy_config(rf.get("/api/assistant-proxy/"))
+    assert get_mocked.status_code == 200
+    mocked_body = get_mocked.content.decode()
+    mocked_data = json.loads(mocked_body)["data"]
+    assert mocked_data["http_proxy"] == UNPARSEABLE_PROXY_PLACEHOLDER
+    assert mocked_data["effective_endpoint"] == UNPARSEABLE_PROXY_PLACEHOLDER
+    for secret in ("alice", "123", "dummy"):
+        assert secret not in mocked_body
+
+    rt = runtime_module.AssistantRuntime()
+    monkeypatch.setattr(agents, "discover", AsyncMock(return_value=[]))
+    monkeypatch.setattr(runtime_module, "list_mcp_tool_names", AsyncMock(return_value=set()))
+    monkeypatch.setattr(store, "configs", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        store,
+        "proxy_settings",
+        AsyncMock(return_value=ProxySettings(enabled=True, http_proxy=ambiguous_fragment)),
+    )
+    discovery = asyncio.run(rt.discover(refresh=True))
+    assert discovery["proxy"]["endpoint"] == UNPARSEABLE_PROXY_PLACEHOLDER
+    assert "alice" not in json.dumps(discovery)
+    assert "dummy" not in json.dumps(discovery)
+
+    # 4. Error scrubbing redacts greedily up to the final '@' across URL tokens and Codex failures.
+    scrubbed_multi = sanitize_proxy_error_text(f"error sending request via {ambiguous_multi_at}: refused")
+    assert scrubbed_multi == "error sending request via socks5h://****@proxy.local:7890: refused"
+    for secret in ("alice", "pa", "dummy"):
+        assert secret not in scrubbed_multi
+
+    scrubbed_frag = sanitize_proxy_error_text(f"error via {ambiguous_fragment} and {ambiguous_path}")
+    assert scrubbed_frag == "error via http://****@proxy.local:7890 and http://****@proxy.local:7890"
+    for secret in ("alice", "123", "dummy"):
+        assert secret not in scrubbed_frag
+
+    lines = [
+        json.dumps({"id": 1, "result": {}}).encode() + b"\n",
+        json.dumps({"id": 2, "result": {"thread": {"id": "th-1"}}}).encode() + b"\n",
+        json.dumps({"id": 3, "result": {"turn": {"id": "tu-1"}}}).encode() + b"\n",
+        json.dumps(
+            {
+                "method": "turn/completed",
+                "params": {
+                    "turn": {
+                        "id": "tu-1",
+                        "status": "failed",
+                        "error": {"message": f"error sending request via {ambiguous_multi_at}: connection refused"},
+                    }
+                },
+            }
+        ).encode()
+        + b"\n",
+    ]
+
+    async def _run_codex():
+        reader = asyncio.StreamReader()
+        for line in lines:
+            reader.feed_data(line)
+        reader.feed_eof()
+        process = SimpleNamespace(stdin=SimpleNamespace(write=lambda _: None, drain=AsyncMock()), stdout=reader)
+        session = SimpleNamespace(id="sess-4", native_session_id="")
+
+        async def emit(kind, payload):
+            pass
+
+        await agents.codex_turn(process, session, "ping", emit)
+
+    with pytest.raises(AssistantError) as codex_exc:
+        asyncio.run(_run_codex())
+
+    assert codex_exc.value.code == BACKEND_UNREACHABLE
+    assert "socks5h://****@proxy.local:7890" in codex_exc.value.message
+    for secret in ("alice", "pa", "dummy"):
+        assert secret not in codex_exc.value.message
+
+    # Bare multi-'@' credentials are also redacted greedily up to the final '@'.
+    scrubbed_bare = sanitize_proxy_error_text("proxy=alice:pa@dummy@proxy.local:7890 refused")
+    assert scrubbed_bare == "proxy=****@proxy.local:7890 refused"
+    for secret in ("alice", "pa", "dummy"):
+        assert secret not in scrubbed_bare
+
+    # 5. Properly percent-encoded reserved characters in credentials are accepted and masked cleanly.
+    monkeypatch.undo()
+    monkeypatch.setenv("IOTSPLOIT_ASSISTANT_STATE_DIR", str(tmp_path))
+    encoded_resp = assistant_proxy_config(
+        rf.put(
+            "/api/assistant-proxy/",
+            data=json.dumps(
+                {
+                    "enabled": True,
+                    "http_proxy": "http://alice:123%23dummy@proxy.local:7890",
+                    "https_proxy": "socks5h://alice:pa%40dummy@proxy.local:7890",
+                }
+            ),
+            content_type="application/json",
+        )
+    )
+    assert encoded_resp.status_code == 200
+    encoded_data = json.loads(encoded_resp.content)["data"]
+    assert encoded_data["http_proxy"] == "http://alice:****@proxy.local:7890"
+    assert encoded_data["https_proxy"] == "socks5h://alice:****@proxy.local:7890"
+    assert encoded_data["effective_endpoint"] == "socks5h://proxy.local:7890"
+    assert "dummy" not in encoded_resp.content.decode()

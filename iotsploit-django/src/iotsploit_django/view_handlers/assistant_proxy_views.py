@@ -11,6 +11,7 @@ from iotsploit_django.adapters.django.assistant import AssistantProxyConfig
 from iotsploit_django.agent_runtime.proxy_policy import (
     DEFAULT_TEST_URL,
     KEEP_PROXY_SENTINEL,
+    UNPARSEABLE_PROXY_PLACEHOLDER,
     ProxyDecryptionError,
     detect_env_proxy,
     has_masked_credentials,
@@ -84,7 +85,8 @@ def _resolve_submitted_proxy(
         if existing_error:
             raise ValueError(existing_error)
         return existing_plain
-    if existing_plain and cleaned == mask_proxy_url(existing_plain):
+    existing_masked = mask_proxy_url(existing_plain) if existing_plain else ""
+    if existing_plain and existing_masked != UNPARSEABLE_PROXY_PLACEHOLDER and cleaned == existing_masked:
         return existing_plain
     if has_masked_credentials(cleaned):
         raise ValueError(

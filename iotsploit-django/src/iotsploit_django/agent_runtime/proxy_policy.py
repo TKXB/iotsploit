@@ -42,8 +42,10 @@ ASSISTANT_HTTPS_PROXY_ENV = "IOTSPLOIT_ASSISTANT_HTTPS_PROXY"
 ASSISTANT_ALL_PROXY_ENV = "IOTSPLOIT_ASSISTANT_ALL_PROXY"
 ASSISTANT_NO_PROXY_ENV = "IOTSPLOIT_ASSISTANT_NO_PROXY"
 
-_GENERIC_CREDENTIAL_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s]+)@")
-_BARE_CREDENTIAL_RE = re.compile(r"(?<!\S)([^\s/@:]+:[^\s/@]+)@")
+# Greedy up to the final '@' inside each URL token (without crossing whitespace or another '://'),
+# so passwords containing '@', '#', '?', or '/' cannot leak a trailing suffix.
+_GENERIC_CREDENTIAL_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)(?:(?!://)[^\s])+@")
+_BARE_CREDENTIAL_RE = re.compile(r"(?<![^\s'\"(\[{<=])([^\s/@:'\"(\[{<=]+:(?!//)(?:(?!://)[^\s])+)@")
 
 
 class ProxyDecryptionError(ValueError):
@@ -115,6 +117,39 @@ def _primary_fernet(*, create: bool = True) -> Fernet | None:
         return Fernet(generated)
 
 
+def _parse_proxy_url(cleaned: str, *, field_name: str = "Proxy URL"):
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError(f"{field_name} cannot contain whitespace or control characters.")
+    if any(ch in cleaned for ch in ("?", "#", ";", "\\")):
+        raise ValueError(
+            f"{field_name} cannot include a path, query, or fragment. "
+            "Percent-encode reserved characters (such as '#', '?', '/', '@') in credentials."
+        )
+    parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in PROXY_SCHEMES or not parsed.hostname:
+        raise ValueError(
+            f"{field_name} must be a valid http://, https://, socks5://, or socks5h:// URL."
+        )
+    if parsed.path or parsed.params or parsed.query or parsed.fragment:
+        raise ValueError(
+            f"{field_name} cannot include a path, query, or fragment. "
+            "Percent-encode reserved characters (such as '#', '?', '/', '@') in credentials."
+        )
+    if (parsed.netloc or "").count("@") > 1:
+        raise ValueError(
+            f"{field_name} contains multiple '@' characters in the authority. "
+            "Percent-encode '@' as '%40' in credentials."
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{field_name} has an invalid port.") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"{field_name} port must be between 1 and 65535.")
+    return parsed, scheme, port
+
+
 def validate_proxy_url(url, *, field_name: str = "Proxy URL") -> str:
     if url is None:
         return ""
@@ -123,20 +158,7 @@ def validate_proxy_url(url, *, field_name: str = "Proxy URL") -> str:
     cleaned = url.strip()
     if not cleaned:
         return ""
-    if any(ch in cleaned for ch in ("\r", "\n", "\t", " ")):
-        raise ValueError(f"{field_name} cannot contain whitespace or control characters.")
-    parsed = urlparse(cleaned)
-    scheme = (parsed.scheme or "").lower()
-    if scheme not in PROXY_SCHEMES or not parsed.hostname:
-        raise ValueError(
-            f"{field_name} must be a valid http://, https://, socks5://, or socks5h:// URL."
-        )
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise ValueError(f"{field_name} has an invalid port.") from exc
-    if port is not None and not (1 <= port <= 65535):
-        raise ValueError(f"{field_name} port must be between 1 and 65535.")
+    _parse_proxy_url(cleaned, field_name=field_name)
     return cleaned
 
 
@@ -258,24 +280,18 @@ def mask_proxy_url(url: str) -> str:
     cleaned = (url or "").strip()
     if not cleaned:
         return ""
-    if any(ch in cleaned for ch in ("\r", "\n", "\t", " ")):
-        return UNPARSEABLE_PROXY_PLACEHOLDER
     try:
-        parsed = urlparse(cleaned)
-        scheme = (parsed.scheme or "").lower()
-        if scheme not in PROXY_SCHEMES or not parsed.hostname:
-            return UNPARSEABLE_PROXY_PLACEHOLDER
-        port = parsed.port
-        if parsed.username is None and parsed.password is None and "@" not in (parsed.netloc or ""):
-            return cleaned
-        hostport = _format_host_port(parsed.hostname, port)
-        if parsed.username is not None and parsed.password is not None:
-            netloc = f"{parsed.username}:{MASK_TOKEN}@{hostport}"
-        else:
-            netloc = f"{MASK_TOKEN}@{hostport}"
-        return urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment))
+        parsed, _, port = _parse_proxy_url(cleaned)
     except ValueError:
         return UNPARSEABLE_PROXY_PLACEHOLDER
+    if parsed.username is None and parsed.password is None and "@" not in (parsed.netloc or ""):
+        return cleaned
+    hostport = _format_host_port(parsed.hostname, port)
+    if parsed.username and parsed.password is not None:
+        netloc = f"{parsed.username}:{MASK_TOKEN}@{hostport}"
+    else:
+        netloc = f"{MASK_TOKEN}@{hostport}"
+    return urlunparse((parsed.scheme, netloc, "", "", "", ""))
 
 
 def proxy_endpoint_label(url: str) -> str:
@@ -283,16 +299,13 @@ def proxy_endpoint_label(url: str) -> str:
     if not cleaned:
         return ""
     try:
-        parsed = urlparse(cleaned)
-        scheme = (parsed.scheme or "").lower()
-        if scheme not in PROXY_SCHEMES or not parsed.hostname:
-            return UNPARSEABLE_PROXY_PLACEHOLDER
-        hostport = _format_host_port(parsed.hostname, parsed.port)
-        if scheme in SOCKS_SCHEMES:
-            return f"{scheme}://{hostport}"
-        return hostport
+        parsed, scheme, port = _parse_proxy_url(cleaned)
     except ValueError:
         return UNPARSEABLE_PROXY_PLACEHOLDER
+    hostport = _format_host_port(parsed.hostname, port)
+    if scheme in SOCKS_SCHEMES:
+        return f"{scheme}://{hostport}"
+    return hostport
 
 
 def sanitize_proxy_error_text(text: str) -> str:
