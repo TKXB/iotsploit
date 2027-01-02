@@ -111,6 +111,7 @@ class SessionIotsploitUsb:
         self._escapes_single_quote = False
         self._is_bsd = False
         self._owned_stages: set[str] = set()
+        self._stage_modes: dict[str, int] = {}
         self._sock: socket.socket | None = None
         self._buf = bytearray()
         self._connector = connector
@@ -152,6 +153,8 @@ class SessionIotsploitUsb:
         self._sock = None
         self._buf.clear()
         self._owned_stages.clear()
+        if hasattr(self, "_stage_modes"):
+            self._stage_modes.clear()
         if sock is not None:
             with suppress(OSError):
                 sock.close()
@@ -1000,18 +1003,29 @@ class SessionIotsploitUsb:
                 raise PermissionError("Refusing to overwrite executable file")
 
         self._write_staged_file(resolved_stage, [data], len(data), len(data) + 1)
-        if target_mode != 0o600:
-            self._apply_file_mode(resolved_stage, target_mode)
+        # Keep the stage file private (0600) through Django's readback and
+        # base_sha conflict checks; apply the preserved destination mode only
+        # inside commit() once Django has decided to commit.
+        if not hasattr(self, "_stage_modes"):
+            self._stage_modes = {}
+        self._stage_modes[resolved_stage] = target_mode
 
     def commit(self, stage: str, path: str, existing: bool):
         resolved = self._resolve_path(path)
         resolved_stage = self._resolve_path(stage)
         mode, cmd = self._preflight_commit(resolved_stage, resolved, existing=existing)
+        stage_modes = getattr(self, "_stage_modes", None)
+        target_mode = stage_modes.pop(resolved_stage, None) if isinstance(stage_modes, dict) else None
+        if target_mode is not None and target_mode != 0o600:
+            self._apply_file_mode(resolved_stage, target_mode)
         self._run_commit(mode, cmd, deadline=time.monotonic() + 30.0)
         self._owned_stages.discard(resolved_stage)
 
     def discard(self, stage: str):
         resolved_stage = self._resolve_path(stage)
+        stage_modes = getattr(self, "_stage_modes", None)
+        if isinstance(stage_modes, dict):
+            stage_modes.pop(resolved_stage, None)
         if resolved_stage not in self._owned_stages:
             return
         self._owned_stages.discard(resolved_stage)

@@ -924,3 +924,136 @@ def test_iotsploit_usb_preserves_single_quotes_and_preflights_stage_readback_and
     res = api("login", transport="iotsploit-usb", host="pi5.vpn.local", port=5025)
     assert res["status"] == "ok"
     assert connected_addrs == [("pi5.vpn.local", 5025, "10.8.0.10")]
+
+
+def test_iotsploit_usb_stage_stays_0600_until_commit_including_on_conflict(tmp_path):
+    import os
+    import stat
+    import subprocess
+    import zlib
+
+    from iotsploit_django.tools.iotsploit_usb_mgr import SessionIotsploitUsb
+
+    target = tmp_path / "notes.txt"
+    target.write_bytes(b"v1\n")
+    os.chmod(target, 0o644)
+
+    events = []
+    open_file = {"path": None, "fh": None, "mode": None}
+
+    sess = object.__new__(SessionIotsploitUsb)
+    sess.default_dir = str(tmp_path)
+    sess.mtu = 4096
+    sess.max_block = 65536
+    sess.max_line = 511
+    sess.max_arg = 447
+    sess._has_rename = True
+    sess._supports_excl = True
+    sess._escapes_single_quote = False
+    sess._is_bsd = False
+    sess._owned_stages = set()
+    sess._stage_modes = {}
+    sess.caps = {
+        "files": True,
+        "list": True,
+        "pull": True,
+        "push": True,
+        "read": True,
+        "write": True,
+        "exec": True,
+    }
+
+    def fake_send_checked(cmd, **kw):
+        events.append(("scpi", cmd))
+        if cmd.startswith("FILE:OPEN "):
+            rest = cmd[len("FILE:OPEN ") :]
+            path_part, mode = rest.rsplit(",", 1)
+            p = path_part.strip('"').replace('""', '"')
+            if mode == "EXCL":
+                fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                open_file.update(path=p, fh=os.fdopen(fd, "wb"), mode="EXCL")
+            elif mode == "READ":
+                open_file.update(path=p, fh=open(p, "rb"), mode="READ")
+            else:
+                raise AssertionError(f"unexpected FILE:OPEN mode {mode}")
+            return [], []
+        if cmd == "DATA:FREE?":
+            return [("line", b"65536")], []
+        if cmd.startswith("FILE:READ? "):
+            n = int(cmd.split()[1])
+            return [("block", open_file["fh"].read(n))], []
+        if cmd == "FILE:CLOSe":
+            if open_file["fh"] is not None:
+                open_file["fh"].close()
+                open_file.update(path=None, fh=None, mode=None)
+            return [], []
+        if cmd.startswith("FILE:SIZE? "):
+            p = cmd[len("FILE:SIZE? ") :].strip('"').replace('""', '"')
+            return [("line", str(os.path.getsize(p)).encode())], []
+        if cmd.startswith("FILE:CRC32? "):
+            p = cmd[len("FILE:CRC32? ") :].strip('"').replace('""', '"')
+            crc = zlib.crc32(open(p, "rb").read()) & 0xFFFFFFFF
+            return [("line", str(crc).encode())], []
+        if cmd.startswith("FILE:REName "):
+            src_s, dst_s = cmd[len("FILE:REName ") :].split('","', 1)
+            src = src_s.lstrip('"').replace('""', '"')
+            dst = dst_s.rstrip('"').replace('""', '"')
+            os.replace(src, dst)
+            return [], []
+        if cmd.startswith("FILE:DELete "):
+            p = cmd[len("FILE:DELete ") :].strip('"').replace('""', '"')
+            os.unlink(p)
+            return [], []
+        raise AssertionError(f"unexpected SCPI command: {cmd}")
+
+    def fake_send_data_write(block, deadline):
+        open_file["fh"].write(block)
+
+    def fake_run_exec(cmd, **kw):
+        events.append(("exec", cmd))
+        proc = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True)
+        return proc.stdout, proc.returncode
+
+    sess._send_checked = fake_send_checked
+    sess._send_data_write = fake_send_data_write
+    sess._run_exec_owned = fake_run_exec
+
+    orig_read = sess.read
+    observed_stage_modes = []
+    mutate_on_stage_read = {"enabled": True}
+
+    def spy_read(path, limit):
+        if path.startswith("st_"):
+            stage_path = tmp_path / path
+            observed_stage_modes.append(stat.S_IMODE(os.stat(stage_path).st_mode))
+            assert not any(kind == "exec" and c.startswith("chmod ") for kind, c in events)
+            if mutate_on_stage_read["enabled"]:
+                target.write_bytes(b"v2-concurrent\n")
+        return orig_read(path, limit)
+
+    sess.read = spy_read
+
+    # 1. Conflict during readback: stage stays 0600, chmod never runs, stage is deleted.
+    v1_sha = views._digest(b"v1\n")
+    res = views._save(sess, "notes.txt", "rejected-secret\n", base_sha=v1_sha)
+    assert res == {"error": "conflict"}
+    assert observed_stage_modes == [0o600]
+    assert not any(kind == "exec" and c.startswith("chmod ") for kind, c in events)
+    assert [p.name for p in tmp_path.iterdir()] == ["notes.txt"]
+    assert target.read_bytes() == b"v2-concurrent\n"
+    assert stat.S_IMODE(os.stat(target).st_mode) == 0o644
+
+    # 2. Clean commit: stage stays 0600 at readback, then commit() applies 0644 right before rename.
+    events.clear()
+    observed_stage_modes.clear()
+    mutate_on_stage_read["enabled"] = False
+    v2_sha = views._digest(b"v2-concurrent\n")
+    res2 = views._save(sess, "notes.txt", "committed-v3\n", base_sha=v2_sha)
+    assert res2 == {"sha256": views._digest(b"committed-v3\n")}
+    assert observed_stage_modes == [0o600]
+    chmod_idx = next(i for i, (k, c) in enumerate(events) if k == "exec" and c.startswith("chmod 0644 "))
+    rename_idx = next(i for i, (k, c) in enumerate(events) if k == "scpi" and c.startswith("FILE:REName "))
+    assert chmod_idx < rename_idx
+    assert target.read_bytes() == b"committed-v3\n"
+    assert stat.S_IMODE(os.stat(target).st_mode) == 0o644
+    assert sess._stage_modes == {}
