@@ -46,13 +46,29 @@ class Session:
     expires: float = field(default_factory=lambda: time.monotonic() + 60)
     transport_type: str = ""
     target_label: str = ""
+    endpoint_key: tuple[str, int] | None = None
     created_at: float = field(default_factory=time.time)
 
 
 _sessions = {}
+_reserved_endpoints = {}
 _guard = threading.Lock()
 _inflight_logins = 0
 _session_listeners = set()
+
+
+def _release_endpoint_locked(endpoint_key, owner):
+    if endpoint_key is not None and _reserved_endpoints.get(endpoint_key) is owner:
+        del _reserved_endpoints[endpoint_key]
+
+
+def _has_cap(remote, cap, fallback="files"):
+    caps = getattr(remote, "caps", None)
+    if not isinstance(caps, dict):
+        return bool(caps)
+    if cap in caps:
+        return bool(caps.get(cap))
+    return bool(caps.get(fallback))
 
 
 def add_sessions_listener(callback):
@@ -81,6 +97,7 @@ def close_all_sessions():
     with _guard:
         entries = list(_sessions.values())
         _sessions.clear()
+        _reserved_endpoints.clear()
         for session in entries:
             if session.timer:
                 session.timer.cancel()
@@ -99,6 +116,7 @@ def _expire(sid, session):
         delay = session.expires - time.monotonic()
         if delay <= 0 and not session.lock.locked():
             del _sessions[sid]
+            _release_endpoint_locked(session.endpoint_key, session)
             was_active = not session.pending
         else:
             timer = threading.Timer(max(1, delay), _expire, (sid, session))
@@ -115,18 +133,45 @@ def _expire(sid, session):
 def _login(body):
     global _inflight_logins
     from iotsploit_django.tools.adb_mgr import SessionADB
+    from iotsploit_django.tools.iotsploit_usb_mgr import (
+        RemoteBusyError,
+        SessionIotsploitUsb,
+        resolve_iotsploit_usb_endpoint,
+    )
     from iotsploit_django.tools.ssh_mgr import SessionSSH
 
     kind = body.pop("transport")
+    endpoint_key = None
+    reservation = object()
+    if kind == "iotsploit-usb":
+        extra_keys = set(body.keys()) - {"host", "port"}
+        if extra_keys or "host" not in body:
+            raise ValueError
+        resolved_ip, resolved_port, _, _ = resolve_iotsploit_usb_endpoint(
+            body["host"], body.get("port")
+        )
+        endpoint_key = (resolved_ip, resolved_port)
+
     with _guard:
         if len(_sessions) + _inflight_logins >= 16:
             return {"error": "session_limit"}
+        if endpoint_key is not None:
+            if endpoint_key in _reserved_endpoints:
+                return {"error": "busy"}
+            _reserved_endpoints[endpoint_key] = reservation
         _inflight_logins += 1
+    committed = False
     try:
         if kind == "ssh":
             remote = SessionSSH(**body)
         elif kind == "adb":
             remote = SessionADB(**body)
+        elif kind == "iotsploit-usb":
+            remote = SessionIotsploitUsb(
+                host=body["host"],
+                port=body.get("port"),
+                resolved_ip=endpoint_key[0],
+            )
         else:
             raise ValueError
         ticket = secrets.token_urlsafe(32)
@@ -134,11 +179,19 @@ def _login(body):
             remote,
             transport_type=kind,
             target_label=getattr(remote, "target_label", ""),
+            endpoint_key=endpoint_key,
         )
         with _guard:
             _sessions[ticket] = session
+            if endpoint_key is not None:
+                _reserved_endpoints[endpoint_key] = session
+        committed = True
+    except RemoteBusyError:
+        return {"error": "busy"}
     finally:
         with _guard:
+            if not committed:
+                _release_endpoint_locked(endpoint_key, reservation)
             _inflight_logins = max(0, _inflight_logins - 1)
     _expire(ticket, session)
     return {"ticket": ticket}
@@ -175,8 +228,12 @@ def _save(remote, path, text, base_sha=None):
     if base_sha is not None and version != base_sha:
         return {"error": "conflict"}
     existing = version is not None
+    raw_prefix = getattr(remote, "stage_prefix", "stage_")
+    raw_hex_bytes = getattr(remote, "stage_hex_bytes", 16)
+    stage_prefix = raw_prefix if isinstance(raw_prefix, str) and raw_prefix else "stage_"
+    stage_hex_bytes = raw_hex_bytes if type(raw_hex_bytes) is int and 4 <= raw_hex_bytes <= 16 else 16
     stage = path.rpartition("/")[0]
-    stage = (stage + "/" if stage else "") + "stage_" + secrets.token_hex(16)
+    stage = (stage + "/" if stage else "") + stage_prefix + secrets.token_hex(stage_hex_bytes)
     try:
         remote.write(path, data, stage, existing)
         if _read(remote, stage) != data:
@@ -215,25 +272,27 @@ def list_active_sessions():
             if session.pending or session.expires <= now:
                 continue
             remote = session.transport
-            result.append(
-                {
-                    "sid": sid,
-                    "transport": session.transport_type or ("adb" if hasattr(remote, "serial") else "ssh"),
-                    "target": session.target_label or getattr(remote, "target_label", ""),
-                    "default_dir": getattr(remote, "default_dir", "."),
-                    "caps": dict(getattr(remote, "caps", {})),
-                    "expires_in_s": max(0, int(session.expires - now)),
-                    "created_at": session.created_at,
-                    "busy": session.lock.locked(),
-                }
-            )
+            entry = {
+                "sid": sid,
+                "transport": session.transport_type or ("adb" if hasattr(remote, "serial") else "ssh"),
+                "target": session.target_label or getattr(remote, "target_label", ""),
+                "default_dir": getattr(remote, "default_dir", "."),
+                "caps": dict(getattr(remote, "caps", {})),
+                "expires_in_s": max(0, int(session.expires - now)),
+                "created_at": session.created_at,
+                "busy": session.lock.locked(),
+            }
+            idn = getattr(remote, "idn", "")
+            if isinstance(idn, str) and idn:
+                entry["idn"] = idn
+            result.append(entry)
     return result
 
 
 def _pull(session, remote, body):
     from .file_views import file_manager
 
-    if not remote.caps.get("files"):
+    if not _has_cap(remote, "pull"):
         raise PermissionError
     remote_path = _validate_transfer_path(body["remote_path"])
     local_path_raw = body.get("local_path")
@@ -283,7 +342,7 @@ def _pull(session, remote, body):
 def _push(session, remote, body):
     from .file_views import file_manager
 
-    if not remote.caps.get("files"):
+    if not _has_cap(remote, "push"):
         raise PermissionError
     remote_path = _validate_transfer_path(body["remote_path"])
     file_path = body.get("file_path")
@@ -342,6 +401,8 @@ def _act(remote, action, body, session=None):
     if not isinstance(path, str):
         raise ValueError
     if action == "list":
+        if not _has_cap(remote, "list"):
+            raise PermissionError
         if path.startswith("/") or body.get("detail"):
             path = _validate_transfer_path(path, allow_dot=True)
         elif path != "." and (
@@ -355,9 +416,13 @@ def _act(remote, action, body, session=None):
     if len(path) > 1024 or any(not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,254}", p) for p in path.split("/")):
         raise ValueError
     if action == "read":
+        if not _has_cap(remote, "read"):
+            raise PermissionError
         data = _read(remote, path)
         return {"text": data.decode(), "sha256": _digest(data)}
     if action == "write":
+        if not _has_cap(remote, "write"):
+            raise PermissionError
         return _save(remote, path, body["text"], body.get("base_sha"))
     raise ValueError
 
@@ -389,10 +454,14 @@ def _dispatch(action, body):
             return {"closed": True}
         if action == "open":
             _expire(sid, session)
-            return {
+            payload = {
                 "session_id": sid,
                 "caps": remote.caps,
             }
+            idn = getattr(remote, "idn", "")
+            if isinstance(idn, str) and idn:
+                payload["idn"] = idn
+            return payload
         return _act(remote, action, body, session=session)
     except (ValueError, TypeError, KeyError, OverflowError, PermissionError, FileNotFoundError, NotADirectoryError):
         raise
@@ -405,6 +474,7 @@ def _dispatch(action, body):
                 if session.timer:
                     session.timer.cancel()
                 _sessions.pop(sid, None)
+                _release_endpoint_locked(session.endpoint_key, session)
             else:
                 session.expires = time.monotonic() + IDLE
             session.lock.release()

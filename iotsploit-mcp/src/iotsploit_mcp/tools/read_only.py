@@ -435,7 +435,7 @@ def register_read_only_tools(
 
         @mcp.tool()
         def remote_sessions() -> dict[str, Any]:
-            """List currently active SSH and ADB remote-login sessions."""
+            """List currently active SSH, ADB, and iotsploit-usb remote-login sessions."""
             return _call("remote_sessions", lambda: client().remote("sessions"))
 
         @mcp.tool()

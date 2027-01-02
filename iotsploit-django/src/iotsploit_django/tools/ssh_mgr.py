@@ -175,7 +175,16 @@ class SessionSSH:
                 if self.sftp:
                     self.sftp.close()
                 self.sftp = None
-            self.caps = {"files": self.sftp is not None, "exec": None}
+            has_sftp = self.sftp is not None
+            self.caps = {
+                "files": has_sftp,
+                "list": has_sftp,
+                "pull": has_sftp,
+                "push": has_sftp,
+                "read": has_sftp,
+                "write": has_sftp,
+                "exec": None,
+            }
             # A login may allow only the SFTP subsystem. Probe without a write.
             try:
                 _, _, code = self.execute("pwd", 5)

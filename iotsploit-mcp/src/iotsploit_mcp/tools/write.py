@@ -458,13 +458,15 @@ def register_write_tools(
         passphrase: Optional[str] = None,
         serial: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Log in to an SSH or ADB target and open a session directly.
+        """Log in to an SSH, ADB, or iotsploit-usb target and open a session directly.
 
         For SSH: pass host, user, optional port (default 22), and either key_path
         (a private key file on the rig, preferred) or password.
         For ADB: pass serial (authorized local USB serial, direct TCP/IP serial
         like 192.168.78.166:5555, or a serial on a remote ADB server).
         Optionally pass host and/or port for a remote ADB server (adb -H/-P).
+        For iotsploit-usb: pass host and optional port (default 5025) for a
+        POSIX SCPI-over-TCP daemon (such as usbscpi_linux_pi5 or usbscpi_daemon).
         Returns {session_id, caps} on success.
         """
 
@@ -493,6 +495,12 @@ def register_write_tools(
                 payload["serial"] = serial
                 if host is not None:
                     payload["host"] = host
+                if port is not None:
+                    payload["port"] = port
+            elif transport == "iotsploit-usb":
+                if not host:
+                    return {"status": "error", "error": "invalid_input"}
+                payload["host"] = host
                 if port is not None:
                     payload["port"] = port
             else:
@@ -531,7 +539,7 @@ def register_write_tools(
         remote_path: str,
         local_path: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Pull an arbitrary or binary file from an active SSH or ADB session to the local host.
+        """Pull an arbitrary or binary file from an active remote session to the local host.
 
         Saves the file to Django's managed uploads/remote_transfers/ area (returning
         host_path, file_path, download_url, size_bytes, and sha256) and optionally
@@ -549,7 +557,7 @@ def register_write_tools(
         local_path: Optional[str] = None,
         file_path: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Push an arbitrary or binary file from the host to an active SSH or ADB session.
+        """Push an arbitrary or binary file from the host to an active remote session.
 
         Supply either local_path (a file path on the rig) or file_path (a relative
         path from Django's managed uploads area). Returns size_bytes and sha256.
