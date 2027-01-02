@@ -16,6 +16,7 @@ IOT_FUZZER_HTTP_ROUTES = {
     "iot_fuzzer_stop_campaign": "iot-fuzzer/testing/campaign/stop/",
     "iot_fuzzer_pause_campaign": "iot-fuzzer/testing/campaign/pause/",
     "iot_fuzzer_reset_campaign": "iot-fuzzer/testing/campaign/reset/",
+    "iot_fuzzer_list_campaigns": "iot-fuzzer/testing/campaigns/",
     "iot_fuzzer_campaign_status": "iot-fuzzer/testing/campaign/status/",
     "iot_fuzzer_campaign_statistics": "iot-fuzzer/testing/statistics/",
     "iot_fuzzer_test_groups": "iot-fuzzer/testing/test-groups/",

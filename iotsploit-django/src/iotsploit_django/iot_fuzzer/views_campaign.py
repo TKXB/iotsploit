@@ -324,6 +324,64 @@ def reset_campaign(request: HttpRequest):
             "message": f"Failed to reset campaign: {str(e)}"
         }, status=500)
 
+def list_campaigns(request: HttpRequest):
+    """
+    GET /api/iot-fuzzer/testing/campaigns/
+    List persisted fuzzing campaigns with both numeric DB ID and runtime UUID.
+    """
+    if request.method != "GET":
+        return method_not_allowed("GET")
+
+    try:
+        raw_limit = request.GET.get("limit", "50")
+        try:
+            limit = int(raw_limit)
+        except (TypeError, ValueError):
+            return JsonResponse(
+                {"status": "error", "message": "limit must be an integer"},
+                status=400,
+            )
+        limit = max(1, min(limit, 200))
+        status_filter = (request.GET.get("status") or "").strip()
+
+        from iotsploit_django.adapters.django.iot_fuzzer.models import FuzzingCampaign
+
+        qs = FuzzingCampaign.objects.all().order_by("-created_at")
+        if status_filter:
+            qs = qs.filter(status=status_filter)
+
+        total_count = qs.count()
+        rows = qs[:limit]
+        campaigns = [
+            {
+                "db_campaign_id": c.id,
+                "campaign_uuid": c.campaign_uuid,
+                "name": c.name,
+                "status": c.status,
+                "protocol_type": c.protocol_type,
+                "total_cases": c.total_cases,
+                "passed_cases": c.passed_cases,
+                "failed_cases": c.failed_cases,
+                "created_at": c.created_at.isoformat() if c.created_at else None,
+                "started_at": c.started_at.isoformat() if c.started_at else None,
+                "completed_at": c.completed_at.isoformat() if c.completed_at else None,
+            }
+            for c in rows
+        ]
+        return JsonResponse({
+            "status": "success",
+            "total_count": total_count,
+            "campaigns": campaigns,
+        })
+
+    except Exception as e:
+        logger.error(f"Error listing campaigns: {str(e)}")
+        return JsonResponse({
+            "status": "error",
+            "message": f"Failed to list campaigns: {str(e)}",
+        }, status=500)
+
+
 def get_campaign_status(request: HttpRequest):
     """
     GET /api/iot-fuzzer/testing/campaign/status/

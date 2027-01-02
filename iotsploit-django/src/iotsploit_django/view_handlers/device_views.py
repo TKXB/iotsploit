@@ -1,7 +1,7 @@
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
-from django.http import HttpRequest, HttpResponse
+from django.http import HttpRequest
 import json
 import logging
 
@@ -10,20 +10,34 @@ from iotsploit_django.tools.monitor_mgr import Pi_Mgr
 from iotsploit_django.composition_root.wiring import get_device_driver_manager
 logger = logging.getLogger(__name__)
 
+@require_GET
 def device_info(request: HttpRequest):
-    """Get device information including battery, WiFi, etc."""
-    battery_charge = "充电中" if Pi_Mgr.Instance().pi_info()["battery"]["Charging"] else "放电中"
+    """Get host device information (hostname, IPs, CPU temp, battery).
 
-    info_dict = {
-        "设备名称": Pi_Mgr.Instance().pi_info()["hostname"],
-        "后台WIFI": Pi_Mgr.Instance().pi_info()["admin_wifi"]["SSID"],
-        "WIFI密码": Pi_Mgr.Instance().pi_info()["admin_wifi"]["PASSWD"],
-        "后台IP": Pi_Mgr.Instance().pi_info()["admin_wifi"]["ADMIN_IP"],
-        "电池电量": Pi_Mgr.Instance().pi_info()["battery"]["Percent"] + " " + battery_charge,
-        "核心温度": Pi_Mgr.Instance().pi_info()["cpu_temp"]
-    }
-    
-    return HttpResponse(json.dumps(info_dict))
+    Credentials (such as Wi-Fi passwords) are intentionally omitted.
+    """
+    try:
+        monitor = Pi_Mgr()
+        system_info = monitor.get_system_info()
+        uname = system_info.get("uname")
+        return JsonResponse({
+            "status": "success",
+            "hostname": system_info.get("hostname"),
+            "ip_addresses": system_info.get("ip_addresses", {}),
+            "platform": {
+                "system": getattr(uname, "system", None),
+                "release": getattr(uname, "release", None),
+                "machine": getattr(uname, "machine", None),
+            },
+            "cpu_temperature": monitor.get_cpu_temperature(),
+            "battery_status": monitor.get_battery_status(),
+        })
+    except Exception as e:
+        logger.error(f"Error getting device info: {str(e)}")
+        return JsonResponse({
+            "status": "error",
+            "message": f"Failed to get device info: {str(e)}",
+        }, status=500)
 
 @csrf_exempt
 @require_POST
@@ -219,6 +233,52 @@ def cleanup_devices(request):
         return JsonResponse({
             "status": "error",
             "message": str(e)
+        }, status=500)
+
+
+@require_GET
+def list_known_devices(request):
+    """Return already-discovered devices from driver caches without probing hardware."""
+    try:
+        device_manager = get_device_driver_manager()
+        devices = []
+        for driver_name in device_manager.list_drivers():
+            driver = device_manager.get_driver_instance(driver_name)
+            if not driver:
+                continue
+            cached = getattr(driver, "_devices", None)
+            if not isinstance(cached, dict):
+                continue
+            driver_enabled = device_manager.is_driver_enabled(driver_name)
+            for device in cached.values():
+                device_dict = device.to_dict(encode_json=True)
+                device_id = device_dict["device_id"]
+                formatted_device = {
+                    "device_id": device_id,
+                    "name": device_dict["name"],
+                    "device_type": device.device_type.value,
+                    "driver": driver_name,
+                    "driver_enabled": driver_enabled,
+                    "state": device_manager.get_device_state(driver_name, device_id).value,
+                    "source": "cached",
+                }
+                for field in ("port", "baud_rate", "vendor_id", "product_id", "interface"):
+                    if field in device_dict:
+                        formatted_device[field] = device_dict[field]
+                if "attributes" in device_dict:
+                    formatted_device["attributes"] = device_dict["attributes"]
+                devices.append(formatted_device)
+
+        response = {"status": "success", "devices": devices}
+        if not devices:
+            response["message"] = "No known devices cached"
+        return JsonResponse(response)
+
+    except Exception as e:
+        logger.error(f"Error listing known devices: {str(e)}")
+        return JsonResponse({
+            "status": "error",
+            "message": f"Failed to list known devices: {str(e)}",
         }, status=500)
 
 

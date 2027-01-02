@@ -97,17 +97,20 @@ def test_invalid_requests_fail_before_listening(monkeypatch, overrides, message)
     assert message in json.loads(response.content)["message"]
 
 
-def test_inspect_log_reports_format_and_named_channels(monkeypatch):
-    monkeypatch.setattr(
-        views,
-        "scan_log",
-        lambda path, max_frames: LogReadStats(
-            format="candump", frames=12, channels_present={"can0", "vcan1"}
-        ),
-    )
+def test_inspect_log_reports_format_and_named_channels(monkeypatch, tmp_path):
+    monkeypatch.setattr(views, "UPLOAD_DIR", str(tmp_path))
+    log_file = tmp_path / "capture.log"
+    log_file.write_text("(0.0) can0 100#01\n", encoding="utf-8")
+    seen_paths = []
+
+    def fake_scan(path, max_frames):
+        seen_paths.append(path)
+        return LogReadStats(format="candump", frames=12, channels_present={"can0", "vcan1"})
+
+    monkeypatch.setattr(views, "scan_log", fake_scan)
     request = RequestFactory().post(
         "/api/inspect_can_log/",
-        data=json.dumps({"path": "/uploads/capture.log"}),
+        data=json.dumps({"path": "capture.log"}),
         content_type="application/json",
     )
 
@@ -118,9 +121,13 @@ def test_inspect_log_reports_format_and_named_channels(monkeypatch):
     assert payload["format"] == "candump"
     assert payload["channels_present"] == ["can0", "vcan1"]
     assert payload["frames"] == 12
+    assert seen_paths == [str(log_file.resolve())]
 
 
-def test_identify_log_preserves_a_candump_interface_name(monkeypatch):
+def test_identify_log_preserves_a_candump_interface_name(monkeypatch, tmp_path):
+    monkeypatch.setattr(views, "UPLOAD_DIR", str(tmp_path))
+    log_file = tmp_path / "capture.log"
+    log_file.write_text("(0.0) can1 100#01\n", encoding="utf-8")
     monkeypatch.setattr(views.TargetManager, "get_instance", staticmethod(Targets))
     monkeypatch.setattr(
         views,
@@ -138,10 +145,84 @@ def test_identify_log_preserves_a_candump_interface_name(monkeypatch):
     monkeypatch.setattr(views, "identities_from_log", identities)
 
     response = views.identify_can_bus(
-        post(channel="", path="/uploads/capture.log", log_channel="can1")
+        post(channel="", path=str(log_file), log_channel="can1")
     )
     payload = json.loads(response.content)
 
     assert response.status_code == 200
     assert payload["log_channel"] == "can1"
+    assert payload["path"] == "capture.log"
     assert seen_channels == ["can1"]
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "/etc/passwd",
+        "../outside.log",
+        "sub/../../outside.log",
+        ".",
+    ],
+)
+def test_can_log_endpoints_reject_paths_outside_uploads(monkeypatch, tmp_path, bad_path):
+    monkeypatch.setattr(views, "UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(views.TargetManager, "get_instance", staticmethod(Targets))
+    monkeypatch.setattr(
+        views,
+        "scan_log",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("read outside upload root")),
+    )
+    monkeypatch.setattr(
+        views,
+        "observe_identities",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("opened live socket")),
+    )
+
+    inspect_resp = views.inspect_can_log(
+        RequestFactory().post(
+            "/api/inspect_can_log/",
+            data=json.dumps({"path": bad_path}),
+            content_type="application/json",
+        )
+    )
+    identify_resp = views.identify_can_bus(post(channel="", path=bad_path))
+
+    assert inspect_resp.status_code == 400
+    assert identify_resp.status_code == 400
+
+
+def test_can_log_endpoints_reject_symlink_escaping_uploads(monkeypatch, tmp_path):
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    outside = tmp_path / "secret.log"
+    outside.write_text("(0.0) can0 100#01\n", encoding="utf-8")
+    link = uploads / "escape.log"
+    link.symlink_to(outside)
+
+    monkeypatch.setattr(views, "UPLOAD_DIR", str(uploads))
+    monkeypatch.setattr(views.TargetManager, "get_instance", staticmethod(Targets))
+    monkeypatch.setattr(
+        views,
+        "scan_log",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("followed escaping symlink")),
+    )
+
+    monkeypatch.setattr(
+        views,
+        "observe_identities",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("opened live socket")),
+    )
+
+    inspect_resp = views.inspect_can_log(
+        RequestFactory().post(
+            "/api/inspect_can_log/",
+            data=json.dumps({"path": "escape.log"}),
+            content_type="application/json",
+        )
+    )
+    identify_resp = views.identify_can_bus(post(channel="", path="escape.log"))
+
+    assert inspect_resp.status_code == 400
+    assert "uploads" in json.loads(inspect_resp.content)["message"]
+    assert identify_resp.status_code == 400
+    assert "uploads" in json.loads(identify_resp.content)["message"]

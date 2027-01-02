@@ -139,10 +139,21 @@ def register_read_only_tools(
             except Exception as exc:
                 logger.warning("Failed to fetch pending plugin input requests: %s", exc)
 
+            backend_health: dict[str, Any] | None = None
+            try:
+                raw_backend = http_client.get("/api/health/")
+                if isinstance(raw_backend, dict) and (
+                    "version" in raw_backend or "checks" in raw_backend or "runtime" in raw_backend
+                ):
+                    backend_health = raw_backend
+            except Exception as exc:
+                logger.warning("Failed to fetch backend liveness health: %s", exc)
+
             return {
                 "status": health.get("status", "success"),
                 "mcp": {"transport": "streamable-http", "mode": "read-only" if read_only else "read-write"},
                 "django": django_payload,
+                "backend_health": backend_health,
                 "plugin_executions": {
                     "active_count": active_count,
                     "active": active_runs,
@@ -206,6 +217,31 @@ def register_read_only_tools(
         return _call("system_health", lambda: client().get("/api/system_health/"))
 
     @mcp.tool()
+    def get_priv_status() -> dict[str, Any]:
+        """Return privileged helper daemon (`iotsploit-privd`) health and status."""
+
+        return _call("get_priv_status", lambda: client().get("/api/priv_status/"))
+
+    @mcp.tool()
+    def get_console_logs(lines: int = 100, level: str = "", since: str = "") -> dict[str, Any]:
+        """Return bounded, redacted recent backend console log lines.
+
+        `lines` is clamped to `1..500`. Optional `level` (e.g. `INFO`, `ERROR`)
+        and ISO timestamp `since` narrow the returned entries.
+        """
+
+        def run() -> dict[str, Any]:
+            clamped = max(1, min(int(lines), 500))
+            params: dict[str, Any] = {"lines": clamped}
+            if level and level.strip():
+                params["level"] = level.strip()
+            if since and since.strip():
+                params["since"] = since.strip()
+            return client().get("/api/console_logs/", params=params)
+
+        return _call("get_console_logs", run)
+
+    @mcp.tool()
     def list_urls() -> dict[str, Any]:
         """List Django API URLs exposed by the backend."""
 
@@ -241,6 +277,16 @@ def register_read_only_tools(
         return _call("list_groups", lambda: client().get("/api/list_groups/"))
 
     @mcp.tool()
+    def list_plugin_packages(kind: str = "") -> dict[str, Any]:
+        """List installed IoTSploit plugin/driver wheel packages.
+
+        Optional `kind` filter: `all`, `plugin`, or `driver`.
+        """
+
+        params = {"kind": kind.strip()} if kind and kind.strip() else None
+        return _call("list_plugin_packages", lambda: client().get("/api/plugin_packages/", params=params))
+
+    @mcp.tool()
     def list_device_drivers() -> dict[str, Any]:
         """List available device drivers."""
 
@@ -253,6 +299,12 @@ def register_read_only_tools(
         path = f"/api/list_device_commands/{quote(device_name, safe='')}/"
         return _call("describe_driver", lambda: client().get(path))
 
+    @mcp.tool()
+    def list_recovery_drivers() -> dict[str, Any]:
+        """List device drivers that publish recovery operations (static metadata, no hardware scan)."""
+
+        return _call("list_recovery_drivers", lambda: client().get("/api/recovery/drivers/"))
+
     def scan_devices(driver_name: str = "all") -> dict[str, Any]:
         """Scan devices through the Django HTTP execution plane."""
 
@@ -263,16 +315,23 @@ def register_read_only_tools(
 
         return _call("scan_devices", run)
 
-    # Legacy full servers keep their tool surface. Inspection-only servers
-    # never register active discovery, so tools/call cannot bypass tools/list.
-    if not read_only:
-        mcp.tool()(scan_devices)
-
-    @mcp.tool()
     def list_devices() -> dict[str, Any]:
-        """List devices known to the Django backend."""
+        """Scan with every enabled driver and list devices found."""
 
         return _call("list_devices", lambda: client().post("/api/list_devices/"))
+
+    # Legacy full servers keep their active discovery surface. Inspection-only
+    # servers never register active scanning tools (`scan_devices`, `list_devices`),
+    # so tools/call cannot trigger hardware probing.
+    if not read_only:
+        mcp.tool()(scan_devices)
+        mcp.tool()(list_devices)
+
+    @mcp.tool()
+    def list_known_devices() -> dict[str, Any]:
+        """List already-discovered devices from backend driver caches without scanning hardware."""
+
+        return _call("list_known_devices", lambda: client().get("/api/devices/known/"))
 
     @mcp.tool()
     def device_info() -> dict[str, Any]:
@@ -328,12 +387,31 @@ def register_read_only_tools(
         return _call("get_current_target", lambda: client().get("/api/get_current_target/"))
 
     @mcp.tool()
+    def get_target_types() -> dict[str, Any]:
+        """Return supported target types accepted by `create_target` and `edit_target`."""
+
+        return _call("get_target_types", lambda: client().get("/api/get_target_types/"))
+
+    @mcp.tool()
+    def get_component_types() -> dict[str, Any]:
+        """Return supported target component types."""
+
+        return _call("get_component_types", lambda: client().get("/api/get_component_types/"))
+
+    @mcp.tool()
+    def get_facet_schemas() -> dict[str, Any]:
+        """Return JSON schemas for registered target component facet keys."""
+
+        return _call("get_facet_schemas", lambda: client().get("/api/get_facet_schemas/"))
+
+    @mcp.tool()
     def get_current_observations(
         target_id: str,
         component_id: str = "",
         source: str = "",
         protocol: str = "",
         subject_kind: str = "",
+        include_samples: bool = False,
     ) -> dict[str, Any]:
         """What has actually been observed on a target, as opposed to configured.
 
@@ -341,13 +419,15 @@ def register_read_only_tools(
         reported seeing. The gap between the two is usually the interesting part.
 
         Only current state: the newest complete successful scan per component,
-        source and scope. Every record carries its own provenance, and `source`
-        is what to read it by -- a plugin name means a tool measured it, while
-        an `agent:` prefix means something was asked to look and reported back.
-        The optional arguments narrow the result; empty means no filter.
+        source and scope. Pass `include_samples=True` to also include incomplete
+        spot-check or monitor sample observations. Every record carries its own
+        provenance, and `source` is what to read it by -- a plugin name means a
+        tool measured it, while an `agent:` prefix means something was asked to
+        look and reported back. The optional arguments narrow the result; empty
+        means no filter.
         """
 
-        params = {
+        params: dict[str, Any] = {
             key: value
             for key, value in (
                 ("target_id", target_id),
@@ -358,11 +438,61 @@ def register_read_only_tools(
             )
             if value
         }
+        if include_samples:
+            params["include_samples"] = "true"
 
         return _call(
             "get_current_observations",
             lambda: client().get("/api/get_current_observations/", params=params),
         )
+
+    @mcp.tool()
+    def inspect_can_log(path: str) -> dict[str, Any]:
+        """Inspect an uploaded CAN log file (format, frame count, and channels).
+
+        `path` must name a CAN log file inside the Django uploads directory (see
+        `list_files`); paths outside uploads are rejected. Never touches live
+        CAN hardware.
+        """
+
+        def run() -> dict[str, Any]:
+            clean_path = (path or "").strip()
+            if not clean_path:
+                return _error_payload(ERROR_PLUGIN_FAILED, "path is required")
+            return client().post("/api/inspect_can_log/", json={"path": clean_path})
+
+        return _call("inspect_can_log", run)
+
+    @mcp.tool()
+    def identify_can_bus_log(
+        target_id: str,
+        path: str,
+        log_channel: str = "",
+    ) -> dict[str, Any]:
+        """Match an uploaded CAN log file against a target's CAN bus catalog.
+
+        Strictly log-only: reads a CAN log inside the Django uploads directory
+        and never opens a live SocketCAN interface. Optional `log_channel`
+        selects a numeric channel or candump interface name inside multi-bus logs.
+        """
+
+        def run() -> dict[str, Any]:
+            clean_target = (target_id or "").strip()
+            clean_path = (path or "").strip()
+            if not clean_target:
+                return _error_payload(ERROR_PLUGIN_FAILED, "target_id is required")
+            if not clean_path:
+                return _error_payload(ERROR_PLUGIN_FAILED, "path is required")
+            payload: dict[str, Any] = {
+                "target_id": clean_target,
+                "path": clean_path,
+            }
+            clean_channel = (log_channel or "").strip()
+            if clean_channel:
+                payload["log_channel"] = clean_channel
+            return client().post("/api/identify_can_bus/", json=payload)
+
+        return _call("identify_can_bus_log", run)
 
     @mcp.tool()
     def firmware_list() -> dict[str, Any]:
@@ -375,6 +505,19 @@ def register_read_only_tools(
         """Return metadata for one registered firmware entry."""
 
         return _call("firmware_info", lambda: client().get(f"/api/firmware/{quote(name, safe='')}/"))
+
+    @mcp.tool()
+    def fuzzer_list_campaigns(status: str = "", limit: int = 50) -> dict[str, Any]:
+        """List persisted IoT fuzzer campaigns with both numeric `db_campaign_id` and runtime `campaign_uuid`."""
+
+        def run() -> dict[str, Any]:
+            clamped = max(1, min(int(limit), 200))
+            params: dict[str, Any] = {"limit": clamped}
+            if status and status.strip():
+                params["status"] = status.strip()
+            return client().get("/api/iot-fuzzer/testing/campaigns/", params=params)
+
+        return _call("fuzzer_list_campaigns", run)
 
     @mcp.tool()
     def fuzzer_campaign_status(campaign_id: str) -> dict[str, Any]:
@@ -395,22 +538,70 @@ def register_read_only_tools(
         )
 
     @mcp.tool()
-    def fuzzer_results_summary(campaign_id: str) -> dict[str, Any]:
-        """Return IoT fuzzer results summary."""
+    def fuzzer_results_summary(campaign_id: int | str) -> dict[str, Any]:
+        """Return IoT fuzzer results summary.
+
+        Accepts either the runtime `campaign_uuid` or numeric `db_campaign_id`
+        from `fuzzer_list_campaigns`.
+        """
 
         return _call(
             "fuzzer_results_summary",
-            lambda: client().get("/api/iot-fuzzer/results/analysis/summary/", params={"campaign_id": campaign_id}),
+            lambda: client().get(
+                "/api/iot-fuzzer/results/analysis/summary/",
+                params={"campaign_id": str(campaign_id).strip()},
+            ),
         )
 
     @mcp.tool()
-    def fuzzer_artifacts(campaign_id: str) -> dict[str, Any]:
-        """Return IoT fuzzer crash/anomaly artifacts."""
+    def fuzzer_artifacts(campaign_id: int | str) -> dict[str, Any]:
+        """Return IoT fuzzer crash/anomaly artifacts.
+
+        Accepts the numeric `db_campaign_id` from `fuzzer_list_campaigns` as
+        either an integer or string.
+        """
 
         return _call(
             "fuzzer_artifacts",
-            lambda: client().get("/api/iot-fuzzer/results/artifacts/", params={"campaign_id": campaign_id}),
+            lambda: client().get(
+                "/api/iot-fuzzer/results/artifacts/",
+                params={"campaign_id": str(campaign_id).strip()},
+            ),
         )
+
+    @mcp.tool()
+    def fuzzer_logs(
+        db_campaign_id: int | str = "",
+        category: str = "",
+        page: int = 1,
+        page_size: int = 50,
+    ) -> dict[str, Any]:
+        """Return paginated IoT fuzzer live logs.
+
+        Pass `db_campaign_id` (the numeric DB ID from `fuzzer_list_campaigns`,
+        as an integer or string) to filter to one campaign; empty returns logs
+        across campaigns.
+        """
+
+        def run() -> dict[str, Any]:
+            params: dict[str, Any] = {
+                "page": max(1, int(page)),
+                "page_size": max(1, min(int(page_size), 200)),
+            }
+            clean_id = str(db_campaign_id).strip() if db_campaign_id not in (None, "") else ""
+            if clean_id:
+                params["campaign_id"] = clean_id
+            if category and category.strip():
+                params["category"] = category.strip()
+            return client().get("/api/iot-fuzzer/results/logs/list/", params=params)
+
+        return _call("fuzzer_logs", run)
+
+    @mcp.tool()
+    def fuzzer_files_tree() -> dict[str, Any]:
+        """Return the IoT fuzzer results file tree."""
+
+        return _call("fuzzer_files_tree", lambda: client().get("/api/iot-fuzzer/results/files/tree/"))
 
     @mcp.tool()
     def get_tools_status() -> dict[str, Any]:

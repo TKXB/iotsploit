@@ -1,12 +1,26 @@
 import json
+import logging
+import re
+from datetime import datetime
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
-import logging
-from datetime import datetime
 from iotsploit_django.consumers import console_log_buffer, log_buffer_lock
 
 # Set up logging
 logger = logging.getLogger(__name__)
+
+MAX_CONSOLE_LOG_LINES = 500
+_BEARER_RE = re.compile(r'(?i)\b(Bearer)\s+(?:\\.|[^\s"\',;}\]\\])+')
+_SECRET_KV_RE = re.compile(
+    r'(?i)(["\']?)\b(password|passwd|passphrase|token|api[_-]?key|secret|iotsploit_remote_token|iotsploit_django_api_token)\b\1'
+    r'(\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s,;}\]]+)'
+)
+
+
+def _redact_log_line(line: str) -> str:
+    """Scrub bearer credentials and secret key-value pairs (raw, JSON, or Python dict)."""
+    redacted = _BEARER_RE.sub(r"\1 [REDACTED]", line)
+    return _SECRET_KV_RE.sub(r"\1\2\1\3[REDACTED]", redacted)
 
 # Back‑compatibility stubs
 reading_console_output = False
@@ -33,7 +47,15 @@ def get_console_logs(request):
     """
     try:
         # Get query parameters
-        lines = int(request.GET.get('lines', 100))
+        raw_lines = request.GET.get('lines', 100)
+        try:
+            lines = int(raw_lines)
+        except (TypeError, ValueError):
+            return JsonResponse({
+                'status': 'error',
+                'message': 'lines must be an integer'
+            }, status=400)
+        lines = max(1, min(lines, MAX_CONSOLE_LOG_LINES))
         level = request.GET.get('level', None)
         since_str = request.GET.get('since', None)
         
@@ -56,14 +78,15 @@ def get_console_logs(request):
             except Exception as e:
                 logger.error(f"Error parsing timestamp: {e}")
         
-        # Limit the number of logs returned
-        limited_logs = logs[-lines:] if lines > 0 else logs
+        # Bound and redact the logs returned
+        limited_logs = [_redact_log_line(line) for line in logs[-lines:]]
         
         return JsonResponse({
             'status': 'success',
             'logs': limited_logs,
             'total': len(logs),
             'returned': len(limited_logs),
+            'max_lines': MAX_CONSOLE_LOG_LINES,
         })
     except Exception as e:
         logger.error(f"Error getting console logs: {e}")
