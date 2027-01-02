@@ -43,6 +43,12 @@ def get_files_tree(request: HttpRequest):
             "file_tree": file_tree
         })
 
+    except ValueError as e:
+        logger.warning(f"Rejected fuzzer files tree request: {str(e)}")
+        return JsonResponse({
+            "status": "error",
+            "message": str(e)
+        }, status=400)
     except Exception as e:
         logger.error(f"Error getting files tree: {str(e)}")
         return JsonResponse({

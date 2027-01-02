@@ -25,6 +25,7 @@ ENDPOINT_METHODS = {
     "stop_campaign": "POST",
     "pause_campaign": "POST",
     "reset_campaign": "POST",
+    "list_campaigns": "GET",
     "get_campaign_status": "GET",
     "get_campaign_statistics": "GET",
     "get_test_groups": "GET",

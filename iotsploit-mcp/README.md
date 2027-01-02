@@ -59,19 +59,31 @@ Codex, Cursor, or generic MCP config:
 
 ## Current Tool Surface
 
-This branch exposes an HTTP-backed MCP surface. Read-only tools are:
+This branch exposes an HTTP-backed MCP surface. Inspection-safe read-only tools
+(registered in both default and `IOTSPLOIT_MCP_READONLY=1` modes; never scan
+hardware, attach probes, open live sockets, or persist writes) are:
 
-- System: `system_status`, `system_health`, `list_urls`
-- Plugins/groups: `list_plugins`, `describe_plugin`, `list_groups`
-- Drivers/devices: `list_device_drivers`, `describe_driver`, `scan_devices`,
-  `list_devices`, `device_info`, `get_driver_states`, `get_device_state`
-- Targets: `list_targets`, `get_target`, `get_current_target`
-- Observations: `get_current_observations`
+- System & diagnostics: `system_status`, `system_health`, `get_priv_status`,
+  `get_console_logs`, `list_urls`
+- Plugins/groups/packages: `list_plugins`, `describe_plugin`,
+  `get_plugin_execution`, `list_groups`, `list_plugin_packages`
+- Drivers/devices (cached/static): `list_device_drivers`, `describe_driver`,
+  `list_recovery_drivers`, `list_known_devices`, `device_info`,
+  `get_driver_states`, `get_device_state`
+- Targets & schemas: `list_targets`, `get_target`, `get_current_target`,
+  `get_target_types`, `get_component_types`, `get_facet_schemas`
+- Observations: `get_current_observations` (supports `include_samples`)
+- CAN log inspection (upload-confined, log-only): `inspect_can_log`,
+  `identify_can_bus_log`
 - Firmware: `firmware_list`, `firmware_info`
-- Fuzzer results: `fuzzer_campaign_status`, `fuzzer_campaign_statistics`,
-  `fuzzer_results_summary`, `fuzzer_artifacts`
+- Fuzzer discovery & results: `fuzzer_list_campaigns`, `fuzzer_campaign_status`,
+  `fuzzer_campaign_statistics`, `fuzzer_results_summary`, `fuzzer_artifacts`,
+  `fuzzer_logs`, `fuzzer_files_tree`
 - Tools/files: `get_tools_status`, `get_tool_details`, `list_files`
 - Local rig helper: `list_serial_ports`
+
+Active hardware discovery tools (excluded in `IOTSPLOIT_MCP_READONLY=1` mode):
+`scan_devices`, `list_devices`.
 
 The mutating tools are `create_target`, `edit_target`, `select_target`,
 `execute_plugin`, `cancel_plugin_execution`, `answer_plugin_input`,

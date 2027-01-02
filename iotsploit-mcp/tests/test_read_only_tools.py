@@ -42,6 +42,14 @@ class FakeClient:
 
     def post(self, path: str, *, json: dict[str, Any] | None = None) -> dict[str, Any]:
         self.posts.append(path)
+        if not hasattr(self, "post_payloads"):
+            self.post_payloads = []
+        self.post_payloads.append((path, json))
+        if path in self.responses:
+            value = self.responses[path]
+            if isinstance(value, Exception):
+                raise value
+            return value
         return {"status": "success"}
 
 
@@ -403,3 +411,153 @@ def test_get_device_state_rejects_blank_identifiers(driver_name: str, device_id:
     assert client.calls == []
     assert body["status"] == "error"
     assert body["message"] == expected_msg
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "expected_path"),
+    [
+        ("get_target_types", "/api/get_target_types/"),
+        ("get_component_types", "/api/get_component_types/"),
+        ("get_facet_schemas", "/api/get_facet_schemas/"),
+        ("get_priv_status", "/api/priv_status/"),
+        ("list_known_devices", "/api/devices/known/"),
+        ("list_recovery_drivers", "/api/recovery/drivers/"),
+        ("fuzzer_files_tree", "/api/iot-fuzzer/results/files/tree/"),
+    ],
+)
+def test_phase1_parameterless_get_tools_hit_expected_routes(tool_name: str, expected_path: str):
+    client = FakeClient({expected_path: {"status": "success", "marker": tool_name}})
+
+    body = _payload(call(client, tool_name))
+
+    assert client.calls == [(expected_path, {})]
+    assert body == {"status": "success", "marker": tool_name}
+
+
+def test_get_console_logs_clamps_lines_and_omits_blank_filters():
+    client = FakeClient({"/api/console_logs/": {"status": "success", "logs": []}})
+
+    call(client, "get_console_logs", lines=9999, level="  ", since="")
+    call(client, "get_console_logs", lines=0, level="ERROR", since="2027-01-01T00:00:00Z")
+
+    assert client.calls == [
+        ("/api/console_logs/", {"lines": 500}),
+        ("/api/console_logs/", {"lines": 1, "level": "ERROR", "since": "2027-01-01T00:00:00Z"}),
+    ]
+
+
+def test_get_current_observations_forwards_include_samples_only_when_true():
+    client = FakeClient()
+
+    call(client, "get_current_observations", target_id="zxd", include_samples=False)
+    call(client, "get_current_observations", target_id="zxd", include_samples=True)
+
+    assert client.calls == [
+        ("/api/get_current_observations/", {"target_id": "zxd"}),
+        ("/api/get_current_observations/", {"target_id": "zxd", "include_samples": "true"}),
+    ]
+
+
+def test_system_status_folds_in_backend_health_and_tolerates_failure():
+    ok_client = FakeClient(
+        {
+            "/api/system_health/": {"status": "success", "health_report": {}},
+            "/api/plugin-executions/active/": {"status": "success", "active_count": 0, "active": []},
+            "/api/plugin-executions/pending/": {"status": "success", "pending": []},
+            "/api/health/": {"version": "0.0.11", "api_version": 1, "runtime": "local", "checks": {"database": "ok"}},
+        }
+    )
+    body = _payload(call(ok_client, "system_status"))
+    assert body["backend_health"] == {
+        "version": "0.0.11",
+        "api_version": 1,
+        "runtime": "local",
+        "checks": {"database": "ok"},
+    }
+
+    fail_client = FakeClient(
+        {
+            "/api/system_health/": {"status": "success", "health_report": {}},
+            "/api/plugin-executions/active/": {"status": "success", "active_count": 0, "active": []},
+            "/api/plugin-executions/pending/": {"status": "success", "pending": []},
+            "/api/health/": DjangoHttpError("HTTP 503", status_code=503),
+        }
+    )
+    fallback_body = _payload(call(fail_client, "system_status"))
+    assert fallback_body["status"] == "success"
+    assert fallback_body["backend_health"] is None
+
+
+def test_list_plugin_packages_forwards_kind_only_when_set():
+    client = FakeClient({"/api/plugin_packages/": {"packages": []}})
+
+    call(client, "list_plugin_packages")
+    call(client, "list_plugin_packages", kind="driver")
+
+    assert client.calls == [
+        ("/api/plugin_packages/", {}),
+        ("/api/plugin_packages/", {"kind": "driver"}),
+    ]
+
+
+def test_inspect_can_log_validates_path_and_posts_payload():
+    client = FakeClient({"/api/inspect_can_log/": {"status": "success", "format": "candump", "frames": 5}})
+
+    blank = _payload(call(client, "inspect_can_log", path="   "))
+    assert blank["status"] == "error"
+    assert blank["message"] == "path is required"
+    assert client.posts == []
+
+    ok = _payload(call(client, "inspect_can_log", path="can/capture.log"))
+    assert ok["format"] == "candump"
+    assert client.post_payloads == [("/api/inspect_can_log/", {"path": "can/capture.log"})]
+
+
+def test_identify_can_bus_log_is_strictly_log_only_and_validates_inputs():
+    client = FakeClient({"/api/identify_can_bus/": {"status": "success", "outcome": "winner"}})
+
+    assert _payload(call(client, "identify_can_bus_log", target_id=" ", path="a.log"))["message"] == "target_id is required"
+    assert _payload(call(client, "identify_can_bus_log", target_id="t1", path=" "))["message"] == "path is required"
+    assert client.posts == []
+
+    call(client, "identify_can_bus_log", target_id="bench", path="capture.log")
+    call(client, "identify_can_bus_log", target_id="bench", path="capture.log", log_channel="can1")
+
+    assert client.post_payloads == [
+        ("/api/identify_can_bus/", {"target_id": "bench", "path": "capture.log"}),
+        ("/api/identify_can_bus/", {"target_id": "bench", "path": "capture.log", "log_channel": "can1"}),
+    ]
+    assert all("channel" not in payload for _, payload in client.post_payloads)
+
+
+def test_fuzzer_list_campaigns_and_logs_clamp_and_forward_params():
+    client = FakeClient(
+        {
+            "/api/iot-fuzzer/testing/campaigns/": {
+                "status": "success",
+                "campaigns": [{"db_campaign_id": 7, "campaign_uuid": "uuid-7"}],
+            },
+            "/api/iot-fuzzer/results/logs/list/": {"status": "success", "logs": []},
+            "/api/iot-fuzzer/results/artifacts/": {"status": "success", "artifacts": []},
+            "/api/iot-fuzzer/results/analysis/summary/": {"status": "success", "summary": {}},
+        }
+    )
+
+    discovered = _payload(call(client, "fuzzer_list_campaigns", status="running", limit=500))
+    db_id = discovered["campaigns"][0]["db_campaign_id"]
+    assert db_id == 7
+
+    call(client, "fuzzer_logs", db_campaign_id=db_id, category="error", page=0, page_size=999)
+    call(client, "fuzzer_logs", db_campaign_id="42")
+    call(client, "fuzzer_logs")
+    call(client, "fuzzer_artifacts", campaign_id=db_id)
+    call(client, "fuzzer_results_summary", campaign_id=db_id)
+
+    assert client.calls == [
+        ("/api/iot-fuzzer/testing/campaigns/", {"limit": 200, "status": "running"}),
+        ("/api/iot-fuzzer/results/logs/list/", {"page": 1, "page_size": 200, "campaign_id": "7", "category": "error"}),
+        ("/api/iot-fuzzer/results/logs/list/", {"page": 1, "page_size": 50, "campaign_id": "42"}),
+        ("/api/iot-fuzzer/results/logs/list/", {"page": 1, "page_size": 50}),
+        ("/api/iot-fuzzer/results/artifacts/", {"campaign_id": "7"}),
+        ("/api/iot-fuzzer/results/analysis/summary/", {"campaign_id": "7"}),
+    ]

@@ -863,54 +863,77 @@ class IoTFuzzerService:
         """
         try:
             import os
-            
+            from pathlib import Path
+
             # Default results path
             if not root_path:
                 from iotsploit_core.utils.helpers import runtime_dir
 
                 root_path = str(runtime_dir() / "fuzzer_results")
-            
-            # Create directory if it doesn't exist
-            if not os.path.exists(root_path):
-                os.makedirs(root_path, exist_ok=True)
-            
-            def build_tree(path: str) -> Dict[str, Any]:
-                """Build file tree recursively"""
-                items = []
-                
+
+            root_candidate = Path(root_path)
+            if os.path.islink(str(root_candidate)) or root_candidate.is_symlink():
+                raise ValueError(f"Refusing to traverse symlinked fuzzer results root: {root_path}")
+
+            # Strictly read-only: return an empty tree without creating missing directories.
+            if not root_candidate.is_dir():
+                return {
+                    'root': root_path,
+                    'tree': [],
+                    'total_files': 0,
+                    'total_size': 0,
+                }
+
+            resolved_root = root_candidate.resolve(strict=True)
+            totals = {'files': 0, 'size': 0}
+
+            def build_tree(path: Path) -> List[Dict[str, Any]]:
+                """Build file tree recursively without following symlinks outside root."""
+                items: List[Dict[str, Any]] = []
+
                 try:
-                    for item in os.listdir(path):
-                        item_path = os.path.join(path, item)
-                        
-                        if os.path.isdir(item_path):
-                            items.append({
-                                'name': item,
-                                'type': 'directory',
-                                'path': item_path,
-                                'children': build_tree(item_path)
-                            })
-                        else:
-                            stat = os.stat(item_path)
-                            items.append({
-                                'name': item,
-                                'type': 'file',
-                                'path': item_path,
-                                'size': stat.st_size,
-                                'modified': datetime.fromtimestamp(stat.st_mtime).isoformat()
-                            })
-                except PermissionError:
-                    pass
-                
+                    entries = sorted(os.scandir(path), key=lambda e: e.name)
+                except (PermissionError, OSError):
+                    return items
+
+                for entry in entries:
+                    if entry.is_symlink():
+                        continue
+                    entry_path = Path(entry.path)
+                    try:
+                        resolved_entry = entry_path.resolve(strict=True)
+                        resolved_entry.relative_to(resolved_root)
+                    except (OSError, ValueError):
+                        continue
+
+                    if entry.is_dir(follow_symlinks=False):
+                        items.append({
+                            'name': entry.name,
+                            'type': 'directory',
+                            'path': str(resolved_entry),
+                            'children': build_tree(resolved_entry),
+                        })
+                    elif entry.is_file(follow_symlinks=False):
+                        stat = entry.stat(follow_symlinks=False)
+                        totals['files'] += 1
+                        totals['size'] += stat.st_size
+                        items.append({
+                            'name': entry.name,
+                            'type': 'file',
+                            'path': str(resolved_entry),
+                            'size': stat.st_size,
+                            'modified': datetime.fromtimestamp(stat.st_mtime).isoformat(),
+                        })
+
                 return items
-            
-            tree = {
-                'root': root_path,
-                'tree': build_tree(root_path),
-                'total_files': self._count_files(root_path),
-                'total_size': self._calculate_directory_size(root_path)
+
+            tree_items = build_tree(resolved_root)
+            return {
+                'root': str(resolved_root),
+                'tree': tree_items,
+                'total_files': totals['files'],
+                'total_size': totals['size'],
             }
-            
-            return tree
             
         except Exception as e:
             logger.error(f"Error getting files tree: {str(e)}")

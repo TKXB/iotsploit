@@ -5,6 +5,7 @@ from iotsploit_django.iot_fuzzer.views import (
     check_mcu_core,
     check_monitor,
     describe_monitor,
+    list_campaigns,
     list_monitors,
     get_campaign_statistics,
     get_campaign_status,
@@ -67,6 +68,7 @@ urlpatterns = [
     path("iot-fuzzer/testing/campaign/pause/", pause_campaign, name="iot_fuzzer_pause_campaign"),
     path("iot-fuzzer/testing/campaign/reset/", reset_campaign, name="iot_fuzzer_reset_campaign"),
     # Testing Page Endpoints - Status and Statistics
+    path("iot-fuzzer/testing/campaigns/", list_campaigns, name="iot_fuzzer_list_campaigns"),
     path("iot-fuzzer/testing/campaign/status/", get_campaign_status, name="iot_fuzzer_campaign_status"),
     path("iot-fuzzer/testing/statistics/", get_campaign_statistics, name="iot_fuzzer_campaign_statistics"),
     path("iot-fuzzer/testing/test-groups/", get_test_groups, name="iot_fuzzer_test_groups"),
