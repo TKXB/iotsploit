@@ -968,7 +968,15 @@ class SessionADB:
     """Bind to an authorized USB, TCP/IP, or remote-server ADB transport without changing daemon privileges."""
 
     root = "/sdcard/Download"
-    caps = {"files": True, "exec": True}
+    caps = {
+        "files": True,
+        "list": True,
+        "pull": True,
+        "push": True,
+        "read": True,
+        "write": True,
+        "exec": True,
+    }
 
     def __init__(self, serial, host=None, port=None):
         if not isinstance(serial, str) or not serial or serial.startswith("-"):

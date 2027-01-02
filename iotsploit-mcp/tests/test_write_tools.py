@@ -657,3 +657,19 @@ def test_remote_login_opens_ssh_and_adb_sessions(tmp_path):
         ("login", {"transport": "adb", "serial": "58434cd2", "host": "192.168.1.1", "port": 5555}),
         ("open", {"ticket": "tkt-1"}),
     ]
+
+    usb_client = RemoteClient()
+    res = _payload(
+        call(
+            usb_client,
+            "remote_login",
+            transport="iotsploit-usb",
+            host="10.8.0.5",
+            port=5025,
+        )
+    )
+    assert res["session_id"] == "sid-1"
+    assert usb_client.remote_calls == [
+        ("login", {"transport": "iotsploit-usb", "host": "10.8.0.5", "port": 5025}),
+        ("open", {"ticket": "tkt-1"}),
+    ]

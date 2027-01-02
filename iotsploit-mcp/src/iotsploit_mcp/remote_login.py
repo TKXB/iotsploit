@@ -19,6 +19,9 @@ def main():
     adb.add_argument("serial")
     adb.add_argument("--host")
     adb.add_argument("--port", type=int)
+    usb = targets.add_parser("iotsploit-usb")
+    usb.add_argument("host")
+    usb.add_argument("--port", type=int, default=5025)
     login = vars(parser.parse_args())
     if login["transport"] == "adb":
         if login.get("host") is None:
