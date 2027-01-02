@@ -741,13 +741,15 @@ def test_iotsploit_usb_post_open_data_free_and_parent_dir_check():
     sess.max_block = 65536
     sess.default_dir = "/tmp"
     sess._has_rename = True
+    sess._supports_excl = True
+    sess._owned_stages = set()
     sess.caps = {"files": True, "list": True, "pull": True, "push": True, "read": True, "write": True, "exec": True}
 
     def fake_send_checked(cmd, **kwargs):
         call_order.append(cmd)
         if cmd == "DATA:FREE?":
-            # Only return non-zero if FILE:OPEN WRITE already ran
-            assert any(c.startswith("FILE:OPEN ") and c.endswith(",WRITE") for c in call_order)
+            # Only return non-zero if FILE:OPEN EXCL/WRITE already ran
+            assert any(c.startswith("FILE:OPEN ") and (c.endswith(",EXCL") or c.endswith(",WRITE")) for c in call_order)
             return [("line", b"65536")], []
         if cmd.startswith("FILE:SIZE? "):
             return [("line", b"5")], []
@@ -775,3 +777,150 @@ def test_iotsploit_usb_post_open_data_free_and_parent_dir_check():
     sess._run_exec_owned = fake_exec_inaccessible
     with pytest.raises(PermissionError):
         sess._classify_target_in_parent("/root/secret/note.txt", need_write_parent=True)
+
+
+def test_iotsploit_usb_clears_terminal_done_and_failed_exec_on_login():
+    from iotsploit_django.tools.iotsploit_usb_mgr import RemoteBusyError, SessionIotsploitUsb
+
+    for terminal_state, latch_err in (("DONE", False), ("FAILED", True)):
+        state_box = {"exec": terminal_state, "latch_on_poll": latch_err, "err_queued": False, "cleared": False}
+
+        def handler(conn, box=state_box):
+            buf = b""
+            while True:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                buf += chunk
+                while b"\n" in buf:
+                    line, _, buf = buf.partition(b"\n")
+                    cmd = line.decode().strip()
+                    if cmd == "*CLS":
+                        box["err_queued"] = False
+                    elif cmd == "*IDN?":
+                        conn.sendall(b"IoTSploit,TermTest,0001,0.1.0\n")
+                    elif cmd == "SYSTem:CAPabilities?":
+                        conn.sendall(b"proto=1;mtu=4096;maxblock=65536;maxline=511;feat=\n")
+                    elif cmd == "SYSTem:HELP:HEADers?":
+                        conn.sendall(b"*IDN?\nSYSTem:EXEC:STATe?\nSYSTem:EXEC:CLEar\nFILE:STATe?\n\n")
+                    elif cmd == "FILE:STATe?":
+                        conn.sendall(b"IDLE\n")
+                    elif cmd == "SYSTem:EXEC:STATe?":
+                        if box["exec"] == "FAILED" and box["latch_on_poll"]:
+                            box["latch_on_poll"] = False
+                            box["err_queued"] = True
+                        conn.sendall((box["exec"] + "\n").encode())
+                    elif cmd == "SYSTem:EXEC:CLEar":
+                        box["exec"] = "IDLE"
+                        box["err_queued"] = False
+                        box["cleared"] = True
+                    elif cmd == "SYSTem:ERRor?":
+                        if box["err_queued"]:
+                            box["err_queued"] = False
+                            conn.sendall(b'-200,"Execution error"\n')
+                        else:
+                            conn.sendall(b'0,"No error"\n')
+
+        srv, port, stop, thread = _start_fake_scpi_server(handler)
+        try:
+            sess = SessionIotsploitUsb("127.0.0.1", port)
+            sess.close()
+            assert state_box["cleared"] is True
+        finally:
+            stop.set()
+            srv.close()
+            thread.join(timeout=2)
+
+    # Open FILE handle (WRITE) must still return busy without closing it.
+    file_cmds = []
+
+    def open_file_handler(conn):
+        buf = b""
+        while True:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return
+            buf += chunk
+            while b"\n" in buf:
+                line, _, buf = buf.partition(b"\n")
+                cmd = line.decode().strip()
+                file_cmds.append(cmd)
+                if cmd == "*IDN?":
+                    conn.sendall(b"IoTSploit,OpenFile,0001,0.1.0\n")
+                elif cmd == "SYSTem:CAPabilities?":
+                    conn.sendall(b"proto=1;mtu=4096;maxblock=65536;maxline=511;feat=\n")
+                elif cmd == "SYSTem:HELP:HEADers?":
+                    conn.sendall(b"*IDN?\nFILE:STATe?\nFILE:CLOSe\n\n")
+                elif cmd == "FILE:STATe?":
+                    conn.sendall(b"WRITE\n")
+                elif cmd == "SYSTem:ERRor?":
+                    conn.sendall(b'0,"No error"\n')
+
+    srv, port, stop, thread = _start_fake_scpi_server(open_file_handler)
+    try:
+        with pytest.raises(RemoteBusyError):
+            SessionIotsploitUsb("127.0.0.1", port)
+        assert not any("CLOS" in c for c in file_cmds)
+    finally:
+        stop.set()
+        srv.close()
+        thread.join(timeout=2)
+
+
+def test_iotsploit_usb_preserves_single_quotes_and_preflights_stage_readback_and_connects_reserved_ip(
+    api, monkeypatch
+):
+    from iotsploit_django.tools import iotsploit_usb_mgr as usb_mgr
+    from iotsploit_django.tools.iotsploit_usb_mgr import SessionIotsploitUsb
+
+    # 1. Single-quote escaping adapts cleanly to updated vs legacy daemons.
+    sess = object.__new__(SessionIotsploitUsb)
+    sess.max_line = 511
+    sess.max_arg = 447
+    sess._escapes_single_quote = False
+    assert sess._escape_arg("printf '%s' ''") == "\"printf '%s' ''\""
+    sess._escapes_single_quote = True
+    assert sess._escape_arg("printf '%s' ''") == "\"printf ''%s'' ''''\""
+
+    # 2. Legacy 127 B preflight catches overlong stage readback BEFORE creating stage,
+    # and discard() never deletes an uncreated/unowned stage.
+    sent_cmds = []
+    sess.max_line = 127
+    sess.max_arg = 223
+    sess._escapes_single_quote = False
+    sess._has_rename = False
+    sess._supports_excl = False
+    sess._is_bsd = False
+    sess._owned_stages = set()
+    sess.default_dir = "/tmp/" + ("d" * 34)
+    sess.caps = {"files": True, "list": True, "pull": True, "push": True, "read": True, "write": True, "exec": True}
+    sess._send_checked = lambda cmd, **kw: (sent_cmds.append(cmd) or [], [])
+    sess._run_exec_owned = lambda cmd, **kw: (sent_cmds.append(cmd) or b"", 0)
+
+    with pytest.raises(ValueError):
+        sess.write("a.txt", b"hi", "st_12345678", False)
+    sess.discard("st_12345678")
+    assert sent_cmds == []
+
+    # 3. _login connects directly to the reserved resolved_ip (no second DNS lookup).
+    connected_addrs = []
+    monkeypatch.setattr(views.threading, "Timer", Mock())
+    monkeypatch.setattr(
+        usb_mgr,
+        "resolve_iotsploit_usb_endpoint",
+        lambda host, port=None: ("10.8.0.10", 5025 if port is None else port, host, 5025 if port is None else port),
+    )
+
+    def fake_session(host, port=None, resolved_ip=None):
+        connected_addrs.append((host, port, resolved_ip))
+        return Mock(
+            caps={"files": False, "list": False, "pull": False, "push": False, "read": False, "write": False, "exec": False},
+            target_label=f"{host}:{port or 5025}",
+            default_dir=".",
+            idn="",
+        )
+
+    monkeypatch.setattr(usb_mgr, "SessionIotsploitUsb", fake_session)
+    res = api("login", transport="iotsploit-usb", host="pi5.vpn.local", port=5025)
+    assert res["status"] == "ok"
+    assert connected_addrs == [("pi5.vpn.local", 5025, "10.8.0.10")]

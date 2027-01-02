@@ -25,10 +25,21 @@ HANDSHAKE_TIMEOUT_S = 5.0
 
 _HOST_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]+$")
 _ERR_LINE_RE = re.compile(rb'^(-?\d+),\s*"(.*)"$')
+_OCTAL_MODE_RE = re.compile(r"^[0-7]{3,4}$")
 
 
 class RemoteBusyError(Exception):
     """Raised when the target daemon already has an unowned active operation."""
+
+
+def validate_iotsploit_usb_target(host: str, port: int | None = None) -> tuple[str, int]:
+    """Validate host and port syntax without resolving DNS."""
+    if not isinstance(host, str) or not host or host.startswith("-") or not _HOST_RE.fullmatch(host):
+        raise ValueError("Invalid iotsploit-usb host")
+    resolved_port = DEFAULT_PORT if port is None else port
+    if type(resolved_port) is not int or not 1 <= resolved_port <= 65535:
+        raise ValueError("Invalid iotsploit-usb port")
+    return host, resolved_port
 
 
 def resolve_iotsploit_usb_endpoint(host: str, port: int | None = None) -> tuple[str, int, str, int]:
@@ -36,32 +47,24 @@ def resolve_iotsploit_usb_endpoint(host: str, port: int | None = None) -> tuple[
 
     Returns ``(resolved_ip, resolved_port, normalized_host, resolved_port)``.
     """
-    if not isinstance(host, str) or not host or host.startswith("-") or not _HOST_RE.fullmatch(host):
-        raise ValueError("Invalid iotsploit-usb host")
-    resolved_port = DEFAULT_PORT if port is None else port
-    if type(resolved_port) is not int or not 1 <= resolved_port <= 65535:
-        raise ValueError("Invalid iotsploit-usb port")
+    norm_host, resolved_port = validate_iotsploit_usb_target(host, port)
     try:
-        infos = socket.getaddrinfo(host, resolved_port, type=socket.SOCK_STREAM)
+        infos = socket.getaddrinfo(norm_host, resolved_port, type=socket.SOCK_STREAM)
     except OSError as exc:
         raise ConnectionError("Could not resolve iotsploit-usb host") from exc
     if not infos:
         raise ConnectionError("Could not resolve iotsploit-usb host")
     resolved_ip = infos[0][4][0]
-    return resolved_ip, resolved_port, host, resolved_port
+    return resolved_ip, resolved_port, norm_host, resolved_port
 
 
 def _normalize_header(raw: str) -> str:
     """Normalize an SCPI command header into canonical uppercase long-form tokens."""
-    token = raw.strip().lstrip(":").upper()
-    return token
+    return raw.strip().lstrip(":").upper()
 
 
 def _header_matches(headers: set[str], *candidates: str) -> bool:
-    for cand in candidates:
-        if cand.upper() in headers:
-            return True
-    return False
+    return any(cand.upper() in headers for cand in candidates)
 
 
 class SessionIotsploitUsb:
@@ -69,19 +72,32 @@ class SessionIotsploitUsb:
 
     stage_prefix = "st_"
     stage_hex_bytes = 4
+    _has_rename = False
+    _supports_excl = False
+    _escapes_single_quote = False
+    _is_bsd = False
 
     def __init__(
         self,
         host: str,
         port: int | None = None,
         *,
+        resolved_ip: str | None = None,
         connector=socket.create_connection,
         handshake_timeout: float = HANDSHAKE_TIMEOUT_S,
     ):
-        resolved_ip, resolved_port, norm_host, _ = resolve_iotsploit_usb_endpoint(host, port)
+        if resolved_ip is not None:
+            norm_host, resolved_port = validate_iotsploit_usb_target(host, port)
+            if not isinstance(resolved_ip, str) or not resolved_ip:
+                raise ValueError("Invalid resolved IP")
+            ip_to_connect = resolved_ip
+        else:
+            ip_to_connect, resolved_port, norm_host, _ = resolve_iotsploit_usb_endpoint(host, port)
+
         self.host = norm_host
         self.port = resolved_port
-        self.endpoint_key = (resolved_ip, resolved_port)
+        self.resolved_ip = ip_to_connect
+        self.endpoint_key = (ip_to_connect, resolved_port)
         self.target_label = f"{norm_host}:{resolved_port}"
         self.default_dir = "."
         self.idn = ""
@@ -91,6 +107,10 @@ class SessionIotsploitUsb:
         self.max_arg = DEFAULT_MAX_ARG
         self.headers: set[str] = set()
         self._has_rename = False
+        self._supports_excl = False
+        self._escapes_single_quote = False
+        self._is_bsd = False
+        self._owned_stages: set[str] = set()
         self._sock: socket.socket | None = None
         self._buf = bytearray()
         self._connector = connector
@@ -107,7 +127,9 @@ class SessionIotsploitUsb:
         deadline = time.monotonic() + max(0.5, float(handshake_timeout))
         try:
             remaining = self._remaining(deadline)
-            sock = self._connector((norm_host, resolved_port), timeout=remaining)
+            # Connect directly to the reserved IP so multi-address DNS cannot
+            # silently fall back to an unreserved peer.
+            sock = self._connector((self.resolved_ip, resolved_port), timeout=remaining)
             with suppress(OSError):
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             with suppress(OSError):
@@ -129,6 +151,7 @@ class SessionIotsploitUsb:
         sock = self._sock
         self._sock = None
         self._buf.clear()
+        self._owned_stages.clear()
         if sock is not None:
             with suppress(OSError):
                 sock.close()
@@ -210,13 +233,22 @@ class SessionIotsploitUsb:
             raise ValueError(f"SCPI command length {len(encoded)} exceeds maxline {self.max_line}")
         return encoded
 
-    def _escape_arg(self, value: str) -> str:
+    def _escape_arg(self, value: str, *, escape_single_quote: bool | None = None) -> str:
         if not isinstance(value, str) or not value or "\n" in value or "\r" in value or "\0" in value:
             raise ValueError("Invalid SCPI string argument")
         escaped = value.replace('"', '""')
+        use_sq = self._escapes_single_quote if escape_single_quote is None else escape_single_quote
+        if use_sq:
+            escaped = escaped.replace("'", "''")
         if len(escaped.encode("utf-8")) > self.max_arg:
             raise ValueError(f"SCPI argument exceeds target buffer limit ({self.max_arg} bytes)")
         return f'"{escaped}"'
+
+    def _preflight_exec_cmd(self, shell_cmd: str) -> str:
+        escaped = self._escape_arg(shell_cmd)
+        wire = f"SYST:EXEC:STARt {escaped}"
+        self._preflight_line(wire)
+        return wire
 
     def _drain_errors(self, deadline: float) -> list[tuple[int, str]]:
         more: list[tuple[int, str]] = []
@@ -265,7 +297,6 @@ class SessionIotsploitUsb:
                 body.append((kind, raw))
             else:
                 raise ConnectionError("Multi-line SCPI response did not terminate")
-            # Now read the trailing SYSTem:ERRor? line.
             kind, raw = self._read_item(dl)
             if kind != "line":
                 raise ConnectionError("Expected error queue line after multi-line response")
@@ -329,7 +360,6 @@ class SessionIotsploitUsb:
     def _query_headers(self, deadline: float) -> set[str]:
         body, errors = self._send_checked("SYSTem:HELP:HEADers?", deadline=deadline, multiline=True)
         if errors:
-            # Fallback to paged header queries when full header list exceeds MTU.
             collected: set[str] = set()
             offset = 0
             page = 16
@@ -370,7 +400,8 @@ class SessionIotsploitUsb:
         self.headers = self._query_headers(deadline)
 
         # 4. Probe ONLY advertised state queries BEFORE running any POSIX check.
-        # Never close or stop an unowned active handle/job on reconnect; return busy instead.
+        # Keep open FILE handles and RUNNING jobs busy without closing/stopping
+        # them, while clearing already-finished terminal DONE/FAILED EXEC state.
         if _header_matches(self.headers, "FILE:STATE?", "FILE:STAT?"):
             st_body, st_err = self._send_checked("FILE:STATe?", deadline=deadline)
             if st_err or not st_body:
@@ -380,12 +411,25 @@ class SessionIotsploitUsb:
                 raise RemoteBusyError("Target has an active unowned FILE handle")
 
         if _header_matches(self.headers, "SYSTEM:EXEC:STATE?", "SYST:EXEC:STAT?"):
-            ex_body, ex_err = self._send_checked("SYSTem:EXEC:STATe?", deadline=deadline)
-            if ex_err or not ex_body:
+            # Query without clear_before so any latched -200 from FAILED is observed
+            # cleanly alongside the state mnemonic instead of treating FAILED as an I/O fault.
+            ex_body, _ = self._send_checked("SYSTem:EXEC:STATe?", deadline=deadline, clear_before=False)
+            if not ex_body:
                 raise ConnectionError("SYSTem:EXEC:STATe? probe failed")
             state = ex_body[0][1].decode("utf-8", errors="replace").strip().upper()
-            if state != "IDLE":
+            if state == "RUNNING":
                 raise RemoteBusyError("Target has an active unowned EXEC job")
+            if state in ("DONE", "FAILED"):
+                if not _header_matches(self.headers, "SYSTEM:EXEC:CLEAR", "SYST:EXEC:CLE"):
+                    raise RemoteBusyError("Target has uncled terminal EXEC state without CLEAR")
+                _, clr_err = self._send_checked("SYSTem:EXEC:CLEar", deadline=deadline)
+                if clr_err:
+                    raise ConnectionError("Failed to clear terminal EXEC state")
+                re_body, re_err = self._send_checked("SYSTem:EXEC:STATe?", deadline=deadline)
+                if re_err or not re_body or re_body[0][1].decode("utf-8", errors="replace").strip().upper() != "IDLE":
+                    raise RemoteBusyError("Target EXEC state did not return to IDLE")
+            elif state != "IDLE":
+                raise RemoteBusyError(f"Target has unexpected EXEC state: {state}")
 
         # 5. Derive granular capabilities
         has_exec_cmds = all(
@@ -412,25 +456,41 @@ class SessionIotsploitUsb:
         has_delete = _header_matches(self.headers, "FILE:DELETE", "FILE:DEL")
         has_data_free = _header_matches(self.headers, "DATA:FREE?")
         self._has_rename = _header_matches(self.headers, "FILE:RENAME", "FILE:REN")
+        self._supports_excl = self._has_rename
 
         is_posix = False
         if has_exec_cmds:
-            # Verify POSIX shell and discover default working directory.
-            out_bytes, exit_code = self._run_exec_owned("uname -s && pwd", deadline=deadline)
+            # Verify POSIX shell, discover CWD, and detect whether the daemon
+            # collapses '' inside double-quoted SCPI strings (legacy e65e35e behavior).
+            probe_cmd = 'uname -s && pwd && printf %s "\'\'"'
+            out_bytes, exit_code = self._run_exec_owned(
+                probe_cmd, deadline=deadline, escape_single_quote=False
+            )
             if exit_code != 0:
                 raise ValueError("Non-POSIX iotsploit-usb target is not supported in v1")
             lines = [ln.strip() for ln in out_bytes.decode("utf-8", errors="replace").splitlines() if ln.strip()]
-            if len(lines) < 2 or not lines[1].startswith("/") or "windows" in lines[0].lower() or "mingw" in lines[0].lower():
+            if len(lines) < 3 or not lines[1].startswith("/") or "windows" in lines[0].lower() or "mingw" in lines[0].lower():
                 raise ValueError("Non-POSIX iotsploit-usb target is not supported in v1")
             is_posix = True
+            self._is_bsd = lines[0].lower() in ("darwin", "freebsd", "openbsd", "netbsd")
             self.default_dir = lines[1]
+            # Updated daemon outputs "''"; legacy daemon collapses '' to "'".
+            self._escapes_single_quote = lines[2] == "'"
 
         can_exec = has_exec_cmds and is_posix
         can_pull = has_pull_cmds
         can_read = has_pull_cmds
-        # Note: DATA:FREE? returns 0 until a writable file is opened; max_block > 0
-        # confirms block writes are wired up at login time.
-        can_push = has_pull_cmds and has_delete and has_data_free and self.max_block > 0 and (self._has_rename or can_exec)
+        # Safe exclusive private staging needs either FILE:OPEN ...,EXCL (updated daemon)
+        # or POSIX shell noclobber creation (can_exec).
+        can_stage = self._supports_excl or can_exec
+        can_push = (
+            has_pull_cmds
+            and has_delete
+            and has_data_free
+            and self.max_block > 0
+            and can_stage
+            and (self._has_rename or can_exec)
+        )
         can_list = can_exec
         # Text remote_write requires verified parent-directory accessibility & existence checks.
         can_write = can_push and can_read and can_exec
@@ -451,8 +511,14 @@ class SessionIotsploitUsb:
         if errors or not body:
             raise ConnectionError("iotsploit-usb target failed health check")
 
-    def _run_exec_owned(self, cmd: str, *, deadline: float) -> tuple[bytes, int]:
-        escaped = self._escape_arg(cmd)
+    def _run_exec_owned(
+        self,
+        cmd: str,
+        *,
+        deadline: float,
+        escape_single_quote: bool | None = None,
+    ) -> tuple[bytes, int]:
+        escaped = self._escape_arg(cmd, escape_single_quote=escape_single_quote)
         start_cmd = f"SYST:EXEC:STARt {escaped}"
         _, start_err = self._send_checked(start_cmd, deadline=deadline)
         if start_err:
@@ -465,7 +531,6 @@ class SessionIotsploitUsb:
             while True:
                 if time.monotonic() >= deadline:
                     raise TimeoutError("iotsploit-usb command timed out")
-                # Do not clear errors before STATe?, and accept the latched -200 on FAILED.
                 st_body, _ = self._send_checked("SYST:EXEC:STATe?", deadline=deadline, clear_before=False)
                 if not st_body:
                     raise ConnectionError("Missing SYST:EXEC:STATe? reply")
@@ -500,7 +565,7 @@ class SessionIotsploitUsb:
         out_bytes, exit_code = self._run_exec_owned(cmd, deadline=time.monotonic() + float(timeout))
         return out_bytes.decode("utf-8", errors="replace"), "", exit_code
 
-    # ---------- path helpers & POSIX inspection ----------
+    # ---------- path helpers, preflight, & POSIX inspection ----------
 
     def _resolve_path(self, path: str) -> str:
         if path == ".":
@@ -517,20 +582,58 @@ class SessionIotsploitUsb:
             return self.default_dir or "."
         return parent or "/"
 
-    def _check_parent_accessible(self, parent: str, *, need_write: bool = False):
+    def _parent_check_cmds(self, parent: str, *, need_write: bool = False) -> tuple[str, str, str | None]:
         qp = shlex.quote(parent)
-        cmd = f'd={qp};[ -d "$d" -a ! -L "$d" -a -r "$d" -a -x "$d" ]'
-        _, code = self._run_exec_owned(cmd, deadline=time.monotonic() + 5.0)
+        dir_cmd = f'd={qp};[ -d "$d" -a ! -L "$d" -a -r "$d" -a -x "$d" ]'
+        not_dir_cmd = f"[ -e {qp} -a ! -d {qp} ]"
+        write_cmd = f'd={qp};[ -w "$d" ]' if need_write else None
+        return dir_cmd, not_dir_cmd, write_cmd
+
+    @staticmethod
+    def _target_classify_cmd(resolved: str) -> str:
+        qt = shlex.quote(resolved)
+        # Compact 56-byte overhead: 2=symlink, 4=absent, 0=regular, 1=non-regular.
+        return f't={qt};[ -L "$t" ]&&exit 2;[ -e "$t" ]||exit 4;[ -f "$t" ]'
+
+    def _stat_mode_cmd(self, resolved: str) -> str:
+        qt = shlex.quote(resolved)
+        return f"stat -f %Lp {qt}" if self._is_bsd else f"stat -c %a {qt}"
+
+    @staticmethod
+    def _chmod_cmd(mode: int, resolved: str) -> str:
+        return f"chmod {mode & 0o777:04o} {shlex.quote(resolved)}"
+
+    @staticmethod
+    def _legacy_create_excl_cmd(stage: str) -> str:
+        return f"umask 077;set -C;: > {shlex.quote(stage)}"
+
+    def _preflight_classify(self, resolved: str, *, need_write_parent: bool = False):
+        parent = self._parent_dir(resolved)
+        dir_cmd, not_dir_cmd, write_cmd = self._parent_check_cmds(parent, need_write=need_write_parent)
+        self._preflight_exec_cmd(dir_cmd)
+        self._preflight_exec_cmd(not_dir_cmd)
+        if write_cmd is not None:
+            self._preflight_exec_cmd(write_cmd)
+        self._preflight_exec_cmd(self._target_classify_cmd(resolved))
+
+    def _preflight_read_file(self, resolved: str):
+        q_path = self._escape_arg(resolved)
+        self._preflight_line(f"FILE:SIZE? {q_path}")
+        self._preflight_line(f"FILE:OPEN {q_path},READ")
+        self._preflight_line(f"FILE:CRC32? {q_path}")
+        if self.caps.get("exec"):
+            self._preflight_classify(resolved, need_write_parent=False)
+
+    def _check_parent_accessible(self, parent: str, *, need_write: bool = False):
+        dir_cmd, not_dir_cmd, write_cmd = self._parent_check_cmds(parent, need_write=need_write)
+        _, code = self._run_exec_owned(dir_cmd, deadline=time.monotonic() + 5.0)
         if code != 0:
-            # Distinguish non-directory from permission/missing error cleanly.
-            chk_cmd = f'[ -e {qp} -a ! -d {qp} ]'
-            _, not_dir = self._run_exec_owned(chk_cmd, deadline=time.monotonic() + 5.0)
+            _, not_dir = self._run_exec_owned(not_dir_cmd, deadline=time.monotonic() + 5.0)
             if not_dir == 0:
                 raise NotADirectoryError
             raise PermissionError("Parent directory is not accessible")
-        if need_write:
-            w_cmd = f'd={qp};[ -w "$d" ]'
-            _, w_code = self._run_exec_owned(w_cmd, deadline=time.monotonic() + 5.0)
+        if write_cmd is not None:
+            _, w_code = self._run_exec_owned(write_cmd, deadline=time.monotonic() + 5.0)
             if w_code != 0:
                 raise PermissionError("Parent directory is not writable")
 
@@ -542,14 +645,26 @@ class SessionIotsploitUsb:
         """
         parent = self._parent_dir(resolved)
         self._check_parent_accessible(parent, need_write=need_write_parent)
-        qt = shlex.quote(resolved)
-        cmd = f't={qt};[ -L "$t" ]&&exit 2;[ -f "$t" ]&&exit 0;[ -e "$t" ]&&exit 3;exit 4'
-        _, code = self._run_exec_owned(cmd, deadline=time.monotonic() + 5.0)
+        _, code = self._run_exec_owned(self._target_classify_cmd(resolved), deadline=time.monotonic() + 5.0)
         if code == 0:
             return "regular"
         if code == 4:
             return "absent"
         raise PermissionError("Target is a symlink or non-regular file")
+
+    def _read_file_mode(self, resolved: str) -> int:
+        out_bytes, code = self._run_exec_owned(self._stat_mode_cmd(resolved), deadline=time.monotonic() + 5.0)
+        if code != 0:
+            raise PermissionError("Could not inspect existing file permissions")
+        raw_mode = out_bytes.decode("utf-8", errors="replace").strip().splitlines()
+        if not raw_mode or not _OCTAL_MODE_RE.fullmatch(raw_mode[0].strip()):
+            raise PermissionError("Unexpected stat mode output")
+        return int(raw_mode[0].strip(), 8) & 0o777
+
+    def _apply_file_mode(self, resolved: str, mode: int):
+        _, code = self._run_exec_owned(self._chmod_cmd(mode, resolved), deadline=time.monotonic() + 5.0)
+        if code != 0:
+            raise PermissionError("Could not set stage file permissions")
 
     def _preflight_commit(self, stage: str, dest: str, existing: bool) -> tuple[str, str]:
         """Validate and build the commit command before opening the stage file.
@@ -566,8 +681,7 @@ class SessionIotsploitUsb:
             raise PermissionError("No safe commit method available")
         flag = "-f" if existing else "-n"
         shell_cmd = f"mv {flag} {shlex.quote(stage)} {shlex.quote(dest)}"
-        escaped = self._escape_arg(shell_cmd)
-        self._preflight_line(f"SYST:EXEC:STARt {escaped}")
+        self._preflight_exec_cmd(shell_cmd)
         return "mv", shell_cmd
 
     def _run_commit(self, mode: str, cmd: str, *, deadline: float):
@@ -589,7 +703,6 @@ class SessionIotsploitUsb:
         cmd = f"ls -1p {shlex.quote(resolved)}"
         out_bytes, exit_code = self._run_exec_owned(cmd, deadline=time.monotonic() + 15.0)
         if len(out_bytes) >= SYS_EXEC_BUF_CAP:
-            # Never present capped shell output as a complete directory listing.
             raise OverflowError("Directory listing exceeded daemon output buffer")
         text = out_bytes.decode("utf-8", errors="replace")
         if exit_code != 0:
@@ -692,21 +805,50 @@ class SessionIotsploitUsb:
                 os.unlink(dest_path)
             raise
 
-    def _write_staged_file(self, stage: str, src_iter, expected_size: int, limit: int) -> tuple[int, str]:
+    def _preflight_stage_write(self, stage: str):
         q_stage = self._escape_arg(stage)
-        open_cmd = f"FILE:OPEN {q_stage},WRITE"
-        size_cmd = f"FILE:SIZE? {q_stage}"
-        crc_cmd = f"FILE:CRC32? {q_stage}"
-        del_cmd = f"FILE:DELete {q_stage}"
-        self._preflight_line(open_cmd)
-        self._preflight_line(size_cmd)
-        self._preflight_line(crc_cmd)
-        self._preflight_line(del_cmd)
+        if self._supports_excl:
+            self._preflight_line(f"FILE:OPEN {q_stage},EXCL")
+        else:
+            if not self.caps.get("exec"):
+                raise PermissionError("Cannot create exclusive private stage without EXCL or exec")
+            self._preflight_exec_cmd(self._legacy_create_excl_cmd(stage))
+            self._preflight_line(f"FILE:OPEN {q_stage},WRITE")
+        self._preflight_line(f"FILE:SIZE? {q_stage}")
+        self._preflight_line(f"FILE:CRC32? {q_stage}")
+        self._preflight_line(f"FILE:DELete {q_stage}")
 
-        dl = time.monotonic() + 120.0
-        _, open_err = self._send_checked(open_cmd, deadline=dl)
+    def _open_stage_exclusive_private(self, stage: str, dl: float):
+        """Create ``stage`` exclusively with mode 0600 and open it for writing."""
+        q_stage = self._escape_arg(stage)
+        if self._supports_excl:
+            _, open_err = self._send_checked(f"FILE:OPEN {q_stage},EXCL", deadline=dl)
+            if not open_err:
+                self._owned_stages.add(stage)
+                return
+            # Fallback if a custom daemon advertises FILE:REName without EXCL mode.
+            if not any(code == -224 for code, _ in open_err) or not self.caps.get("exec"):
+                raise PermissionError("Could not exclusively create remote stage file")
+            self._supports_excl = False
+
+        if not self.caps.get("exec"):
+            raise PermissionError("Cannot create exclusive private stage without EXCL or exec")
+        _, code = self._run_exec_owned(self._legacy_create_excl_cmd(stage), deadline=dl)
+        if code != 0:
+            raise PermissionError("Could not exclusively create remote stage file")
+        self._owned_stages.add(stage)
+        _, open_err = self._send_checked(f"FILE:OPEN {q_stage},WRITE", deadline=dl)
         if open_err:
             raise PermissionError("Could not open remote stage file for writing")
+
+    def _write_staged_file(self, stage: str, src_iter, expected_size: int, limit: int) -> tuple[int, str]:
+        q_stage = self._escape_arg(stage)
+        size_cmd = f"FILE:SIZE? {q_stage}"
+        crc_cmd = f"FILE:CRC32? {q_stage}"
+        self._preflight_stage_write(stage)
+
+        dl = time.monotonic() + 120.0
+        self._open_stage_exclusive_private(stage, dl)
 
         opened = True
         hasher = hashlib.sha256()
@@ -776,17 +918,21 @@ class SessionIotsploitUsb:
         stage_prefix = f"{parent.rstrip('/')}/" if parent not in ("", ".") else ""
         stage = f"{stage_prefix}{self.stage_prefix}{secrets.token_hex(self.stage_hex_bytes)}"
 
-        # Preflight BOTH staging and final commit lines BEFORE opening the stage file.
+        # Preflight ALL staging, permission, and final commit lines BEFORE opening stage.
         commit_mode, commit_cmd = self._preflight_commit(stage, resolved, existing=True)
-        q_stage = self._escape_arg(stage)
-        self._preflight_line(f"FILE:OPEN {q_stage},WRITE")
-        self._preflight_line(f"FILE:SIZE? {q_stage}")
-        self._preflight_line(f"FILE:CRC32? {q_stage}")
-        self._preflight_line(f"FILE:DELete {q_stage}")
-
+        self._preflight_stage_write(stage)
         if self.caps.get("exec"):
-            # Verify parent accessibility & ensure destination is not a symlink or directory.
-            self._classify_target_in_parent(resolved, need_write_parent=True)
+            self._preflight_classify(resolved, need_write_parent=True)
+            self._preflight_exec_cmd(self._stat_mode_cmd(resolved))
+            self._preflight_exec_cmd(self._chmod_cmd(0o644, stage))
+
+        target_mode: int | None = None
+        if self.caps.get("exec"):
+            state = self._classify_target_in_parent(resolved, need_write_parent=True)
+            if state == "regular":
+                target_mode = self._read_file_mode(resolved) or 0o644
+            else:
+                target_mode = 0o644
 
         committed = False
         try:
@@ -799,8 +945,11 @@ class SessionIotsploitUsb:
                         yield chunk
 
             total, sha_hex = self._write_staged_file(stage, _chunks(), src_stat.st_size, limit)
+            if target_mode is not None and target_mode != 0o600:
+                self._apply_file_mode(stage, target_mode)
             self._run_commit(commit_mode, commit_cmd, deadline=time.monotonic() + 30.0)
             committed = True
+            self._owned_stages.discard(stage)
             return total, sha_hex
         finally:
             if not committed:
@@ -813,6 +962,7 @@ class SessionIotsploitUsb:
         if not self.caps.get("read"):
             raise PermissionError("Read not supported on target")
         resolved = self._resolve_path(path)
+        self._preflight_read_file(resolved)
         if self.caps.get("exec"):
             state = self._classify_target_in_parent(resolved, need_write_parent=False)
             if state == "absent":
@@ -826,33 +976,45 @@ class SessionIotsploitUsb:
         resolved = self._resolve_path(path)
         resolved_stage = self._resolve_path(stage)
 
-        # Preflight all stage & commit wire lines BEFORE touching target state.
+        # Preflight the ENTIRE save lifecycle (stage create/write/verify, Django's
+        # stage readback, destination readback, permission preservation, commit,
+        # and discard) BEFORE creating the stage file.
+        self._preflight_stage_write(resolved_stage)
+        self._preflight_read_file(resolved_stage)
+        self._preflight_read_file(resolved)
+        self._preflight_classify(resolved, need_write_parent=True)
         self._preflight_commit(resolved_stage, resolved, existing=existing)
-        q_stage = self._escape_arg(resolved_stage)
-        self._preflight_line(f"FILE:OPEN {q_stage},WRITE")
-        self._preflight_line(f"FILE:SIZE? {q_stage}")
-        self._preflight_line(f"FILE:CRC32? {q_stage}")
-        self._preflight_line(f"FILE:DELete {q_stage}")
-
-        # Verify parent accessibility & target status (no symlinks; non-executable existing file).
-        target_state = self._classify_target_in_parent(resolved, need_write_parent=True)
-        if existing and target_state != "regular":
-            raise PermissionError("Target is not a regular file")
         if existing:
-            _, ex_code = self._run_exec_owned(f"[ ! -x {shlex.quote(resolved)} ]", deadline=time.monotonic() + 5.0)
-            if ex_code != 0:
+            self._preflight_exec_cmd(self._stat_mode_cmd(resolved))
+            self._preflight_exec_cmd(self._chmod_cmd(0o644, resolved_stage))
+
+        # Verify parent accessibility & target status (no symlinks; preserve existing mode;
+        # refuse to overwrite executable files).
+        target_state = self._classify_target_in_parent(resolved, need_write_parent=True)
+        target_mode = 0o600
+        if existing:
+            if target_state != "regular":
+                raise PermissionError("Target is not a regular file")
+            target_mode = self._read_file_mode(resolved)
+            if target_mode & 0o111:
                 raise PermissionError("Refusing to overwrite executable file")
 
         self._write_staged_file(resolved_stage, [data], len(data), len(data) + 1)
+        if target_mode != 0o600:
+            self._apply_file_mode(resolved_stage, target_mode)
 
     def commit(self, stage: str, path: str, existing: bool):
         resolved = self._resolve_path(path)
         resolved_stage = self._resolve_path(stage)
         mode, cmd = self._preflight_commit(resolved_stage, resolved, existing=existing)
         self._run_commit(mode, cmd, deadline=time.monotonic() + 30.0)
+        self._owned_stages.discard(resolved_stage)
 
     def discard(self, stage: str):
         resolved_stage = self._resolve_path(stage)
+        if resolved_stage not in self._owned_stages:
+            return
+        self._owned_stages.discard(resolved_stage)
         q_stage = self._escape_arg(resolved_stage)
         cmd = f"FILE:DELete {q_stage}"
         self._preflight_line(cmd)

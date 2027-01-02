@@ -167,7 +167,11 @@ def _login(body):
         elif kind == "adb":
             remote = SessionADB(**body)
         elif kind == "iotsploit-usb":
-            remote = SessionIotsploitUsb(**body)
+            remote = SessionIotsploitUsb(
+                host=body["host"],
+                port=body.get("port"),
+                resolved_ip=endpoint_key[0],
+            )
         else:
             raise ValueError
         ticket = secrets.token_urlsafe(32)
